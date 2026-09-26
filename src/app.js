@@ -1,0 +1,164 @@
+import express from "express";
+import cors from "cors";
+import morgan from "morgan";
+import helmet from "helmet";
+import rateLimit from "express-rate-limit";
+import cookieParser from "cookie-parser";
+
+import env from "./config/env.js";
+import sendRes from "./utils/sendRes.js";
+
+import userRoutes from "./routes/userRoutes.js";
+import userProfileRoutes from "./routes/profileRoutes.js";
+import interactionRoutes from "./routes/interactionRoutes.js";
+import chatRoutes from "./routes/chatRoutes.js";
+import appRoutes from "./routes/appRoutes.js";
+
+const app = express();
+
+/*
+|--------------------------------------------------------------------------
+| Security
+|--------------------------------------------------------------------------
+*/
+
+app.use(helmet());
+
+/*
+|--------------------------------------------------------------------------
+| CORS
+|--------------------------------------------------------------------------
+*/
+
+app.use(
+  cors({
+    origin: env.CLIENT_URL,
+    credentials: true,
+  })
+);
+
+/*
+|--------------------------------------------------------------------------
+| Rate Limiting
+|--------------------------------------------------------------------------
+*/
+
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    message: "Too many requests. Please try again later.",
+  },
+});
+
+app.use("/api", apiLimiter);
+
+/*
+|--------------------------------------------------------------------------
+| Request Logging
+|--------------------------------------------------------------------------
+*/
+
+if (env.NODE_ENV !== "test") {
+  app.use(morgan("dev"));
+} else {
+  app.use(morgan("tiny"));
+}
+
+/*
+|--------------------------------------------------------------------------
+| Body Parsers
+|--------------------------------------------------------------------------
+*/
+
+app.use(express.json({ limit: "10mb" }));
+
+app.use(
+  express.urlencoded({
+    extended: true,
+    limit: "10mb",
+  })
+);
+
+/*
+|--------------------------------------------------------------------------
+| Cookies
+|--------------------------------------------------------------------------
+*/
+
+app.use(cookieParser());
+
+/*
+|--------------------------------------------------------------------------
+| Health Check
+|--------------------------------------------------------------------------
+*/
+
+app.get("/", (req, res) => {
+  return sendRes(res, 200, true, "LoveDating API is running", {
+    version: "1.0.0",
+    env: env.NODE_ENV,
+  });
+});
+
+app.get("/health", (req, res) => {
+ return sendRes(res, 200, true, "LoveDating API is running");
+});
+
+/*
+|--------------------------------------------------------------------------
+| API Routes
+|--------------------------------------------------------------------------
+*/
+
+// Add your routes here as we create them.
+//
+// Example:
+//
+// import authRoutes from "./routes/auth.routes.js";
+// app.use("/api/v1/auth", authRoutes);
+
+const basePath = "/api/v1";
+
+app.use(`${basePath}/users`, userRoutes);
+app.use(`${basePath}/user/profile`, userProfileRoutes);
+app.use(`${basePath}/interactions`, interactionRoutes);
+app.use(`${basePath}/chat`, chatRoutes);
+app.use(`${basePath}/app`, appRoutes);
+
+
+/*
+|--------------------------------------------------------------------------
+| 404 Handler
+|--------------------------------------------------------------------------
+*/
+
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `Route not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+/*
+|--------------------------------------------------------------------------
+| Global Error Handler
+|--------------------------------------------------------------------------
+*/
+
+app.use((err, req, res, next) => {
+  console.error("Error:", err);
+
+  const statusCode = err.statusCode || 500;
+
+  res.status(statusCode).json({
+    success: false,
+    message:
+      err.message || "Internal server error",
+  });
+});
+
+export default app;

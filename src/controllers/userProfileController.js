@@ -1,0 +1,342 @@
+import sendRes from "../utils/sendRes.js";
+import User from "../models/User.js";
+import UserProfile from "../models/profileSchema.js";
+import logger from "../utils/logger.js";
+import { uploadMultipleFiles } from "../services/s3_Service.js";
+import { hashPassword, isValidPassword } from "../services/password.js";
+
+// ============================================
+// Get Profile
+// ============================================
+
+export const getProfile = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        const user = await User.findById(id).select("-password -otp -refreshToken").lean();
+        if (!user) return sendRes(res, 404, false, "User not found");
+
+        const userProfile = await UserProfile.findOne({ userId: id }).lean();
+
+        return sendRes(res, 200, true, "User profile", { user, userProfile });
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+// ============================================
+// Update Basic Details
+// ============================================
+
+export const handleUpdateBasicDetails = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        const { fullName, email, dob, gender, height } = req.body || {};
+        const updateData = {};
+
+        if (fullName !== undefined) {
+            if (typeof fullName !== "string" || !fullName.trim()) return sendRes(res, 400, false, "Full name is required");
+            updateData.fullName = fullName.trim();
+        }
+
+        if (email !== undefined) {
+            updateData.email = typeof email === "string" && email.trim() ? email.trim().toLowerCase() : null;
+        }
+
+        if (dob !== undefined) updateData.dob = dob;
+        if (gender !== undefined) updateData.gender = gender;
+        if (height !== undefined) updateData.height = typeof height === "string" ? height.trim() : height;
+
+        if (Object.keys(updateData).length === 0) return sendRes(res, 400, false, "No fields provided to update");
+
+        const userProfile = await UserProfile.findOneAndUpdate(
+            { userId: id },
+            { $set: { userId: id, ...updateData } },
+            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return sendRes(res, 200, true, "Basic details updated successfully", userProfile);
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+// ============================================
+// Update Work / Profession
+// ============================================
+
+export const handleUpdateWorkEducation = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        const { profession, professionDetails } = req.body || {};
+        const updateData = {};
+
+        if (profession !== undefined) {
+            if (typeof profession !== "string" || !profession.trim()) return sendRes(res, 400, false, "Profession is required");
+            updateData.profession = profession.trim();
+        }
+
+        if (professionDetails !== undefined) {
+            updateData.professionDetails = typeof professionDetails === "string" && professionDetails.trim() ? professionDetails.trim() : null;
+        }
+
+        if (Object.keys(updateData).length === 0) return sendRes(res, 400, false, "No fields provided to update");
+
+        const userProfile = await UserProfile.findOneAndUpdate(
+            { userId: id },
+            { $set: { userId: id, ...updateData } },
+            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return sendRes(res, 200, true, "Work details updated successfully", userProfile);
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+// ============================================
+// Update Interests
+// ============================================
+
+export const handleUpdateInterests = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        const { interests } = req.body || {};
+
+        if (interests === undefined) return sendRes(res, 400, false, "Interests are required");
+        if (!Array.isArray(interests)) return sendRes(res, 400, false, "Interests must be an array");
+
+        const cleanedInterests = interests.map((item) => String(item).trim()).filter(Boolean);
+
+        const userProfile = await UserProfile.findOneAndUpdate(
+            { userId: id },
+            { $set: { userId: id, interests: cleanedInterests } },
+            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return sendRes(res, 200, true, "Interests updated successfully", userProfile);
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+// ============================================
+// Update Dating Preferences
+// ============================================
+
+export const handleDatingPreferences = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        const { lookingFor, whatImReallyInto } = req.body || {};
+        const updateData = {};
+
+        if (lookingFor !== undefined) {
+            if (!Array.isArray(lookingFor)) return sendRes(res, 400, false, "lookingFor must be an array");
+            updateData.lookingFor = lookingFor.map((item) => String(item).trim()).filter(Boolean);
+        }
+
+        if (whatImReallyInto !== undefined) {
+            if (!Array.isArray(whatImReallyInto)) return sendRes(res, 400, false, "whatImReallyInto must be an array");
+            updateData.whatImReallyInto = whatImReallyInto.map((item) => String(item).trim()).filter(Boolean);
+        }
+
+        if (Object.keys(updateData).length === 0) return sendRes(res, 400, false, "No fields provided to update");
+
+        const userProfile = await UserProfile.findOneAndUpdate(
+            { userId: id },
+            { $set: { userId: id, ...updateData } },
+            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return sendRes(res, 200, true, "Dating preferences updated successfully", userProfile);
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+// ============================================
+// Update Lifestyle
+// ============================================
+
+export const handleLifeStyle = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        const { drinking, smoking, workout, kids, familyPlans, maritalStatus } = req.body || {};
+        const updateData = {};
+
+        if (drinking !== undefined) updateData["lifestyle.drinking"] = drinking;
+        if (smoking !== undefined) updateData["lifestyle.smoking"] = smoking;
+        if (workout !== undefined) updateData["lifestyle.workout"] = workout;
+        if (kids !== undefined) updateData["lifestyle.kids"] = kids;
+        if (familyPlans !== undefined) updateData["lifestyle.familyPlans"] = familyPlans;
+        if (maritalStatus !== undefined) updateData["lifestyle.maritalStatus"] = maritalStatus;
+
+        if (Object.keys(updateData).length === 0) return sendRes(res, 400, false, "No fields provided to update");
+
+        const userProfile = await UserProfile.findOneAndUpdate(
+            { userId: id },
+            { $set: { userId: id, ...updateData } },
+            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return sendRes(res, 200, true, "Lifestyle updated successfully", userProfile);
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+// ============================================
+// Update Location
+// ============================================
+
+export const handleUpdateLocation = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        const { latitude, longitude } = req.body || {};
+
+        if (latitude === undefined || longitude === undefined) return sendRes(res, 400, false, "Latitude and longitude are required");
+
+        const lat = Number(latitude);
+        const lng = Number(longitude);
+
+        if (!Number.isFinite(lat) || !Number.isFinite(lng)) return sendRes(res, 400, false, "Invalid latitude or longitude");
+        if (lat < -90 || lat > 90) return sendRes(res, 400, false, "Invalid latitude");
+        if (lng < -180 || lng > 180) return sendRes(res, 400, false, "Invalid longitude");
+
+        const userProfile = await UserProfile.findOneAndUpdate(
+            { userId: id },
+            { $set: { userId: id, location: { type: "Point", coordinates: [lng, lat] } } },
+            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return sendRes(res, 200, true, "Location updated successfully", userProfile);
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+// ============================================
+// Update Prompts
+// ============================================
+
+export const handleUpdatePrompts = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        const { prompts } = req.body || {};
+
+        if (prompts === undefined) return sendRes(res, 400, false, "Prompts are required");
+        if (!Array.isArray(prompts)) return sendRes(res, 400, false, "Prompts must be an array");
+
+        const cleanedPrompts = prompts.map((prompt) => ({
+            heading: String(prompt?.heading || "").trim(),
+            description: String(prompt?.description || "").trim(),
+        }));
+
+        const invalidPrompt = cleanedPrompts.some((prompt) => !prompt.heading || !prompt.description);
+        if (invalidPrompt) return sendRes(res, 400, false, "Each prompt must contain heading and description");
+
+        const longPrompt = cleanedPrompts.some((prompt) => prompt.description.length > 180);
+        if (longPrompt) return sendRes(res, 400, false, "Prompt description cannot exceed 180 characters");
+
+        const userProfile = await UserProfile.findOneAndUpdate(
+            { userId: id },
+            { $set: { userId: id, prompts: cleanedPrompts, status: "active" } },
+            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return sendRes(res, 200, true, "Prompts updated successfully", userProfile);
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+// ============================================
+// Update Password
+// ============================================
+
+export const handleUpdatePassword = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        const { password, newPassword } = req.body || {};
+
+        if (password === undefined || newPassword === undefined) return sendRes(res, 400, false, "Password and new password are required");
+
+        const isValidPassword = isValidPassword(newPassword);
+
+        if (!isValidPassword) return sendRes(res, 400, false, "Invalid password");
+
+        const user = await User.findById(id).select("-password -otp -refreshToken").lean();
+        if (!user) return sendRes(res, 404, false, "User not found");
+
+        const hashPassword = await hashPassword(newPassword);
+
+        const userProfile = await UserProfile.findOneAndUpdate(
+            { userId: id },
+            { $set: { userId: id, password: hashPassword } },
+            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return sendRes(res, 200, true, "Password updated successfully", userProfile);
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+
+// ============================================
+// Update Images
+// ============================================
+
+export const handleUploadProfileImages = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        if (!req.files?.length) return sendRes(res, 400, false, "Images are required");
+
+        const keys = await uploadMultipleFiles({
+            files: req.files,
+            folder: `profiles/${id}`,
+        });
+
+        const userProfile = await UserProfile.findOneAndUpdate(
+            { userId: id },
+            { $push: { images: { $each: keys } } },
+            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        );
+
+        return sendRes(res, 200, true, "Profile images uploaded successfully", {
+            keys,
+            profile: userProfile,
+        });
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
