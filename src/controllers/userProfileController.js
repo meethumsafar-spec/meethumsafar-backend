@@ -286,22 +286,20 @@ export const handleUpdatePassword = async (req, res) => {
 
         if (password === undefined || newPassword === undefined) return sendRes(res, 400, false, "Password and new password are required");
 
-        const isValidPassword = isValidPassword(newPassword);
+        const isValidPass = isValidPassword(newPassword);
 
-        if (!isValidPassword) return sendRes(res, 400, false, "Invalid password");
+        if (!isValidPass) return sendRes(res, 400, false, "Invalid password");
 
-        const user = await User.findById(id).select("-password -otp -refreshToken").lean();
+        const user = await User.findById(id).select("-password -otp -refreshToken");
         if (!user) return sendRes(res, 404, false, "User not found");
 
-        const hashPassword = await hashPassword(newPassword);
+        const hashPass = await hashPassword(newPassword);
 
-        const userProfile = await UserProfile.findOneAndUpdate(
-            { userId: id },
-            { $set: { userId: id, password: hashPassword } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
-        );
+        user.password = hashPass;
+        if (user.profileStage !== "complete") user.profileStage = "gallery";
+        await user.save();
 
-        return sendRes(res, 200, true, "Password updated successfully", userProfile);
+        return sendRes(res, 200, true, "Password updated successfully", user);
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");
@@ -325,12 +323,20 @@ export const handleUploadProfileImages = async (req, res) => {
             folder: `profiles/${id}`,
         });
 
+        const user = await User.findById(id).select("-password -otp -refreshToken");
+        if (!user) return sendRes(res, 404, false, "User not found");
+
+        if (user.profileStage !== "complete") user.profileStage = "personal-info";
+        
+
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $push: { images: { $each: keys } } },
             { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
 
+        await user.save();
+        
         return sendRes(res, 200, true, "Profile images uploaded successfully", {
             keys,
             profile: userProfile,

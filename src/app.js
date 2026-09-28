@@ -36,6 +36,7 @@ app.use(
     credentials: true,
   })
 );
+app.set("trust proxy", 1);
 
 /*
 |--------------------------------------------------------------------------
@@ -123,7 +124,7 @@ app.get("/health", (req, res) => {
 
 const basePath = "/api/v1";
 
-app.use(`${basePath}/users`, userRoutes);
+app.use(`${basePath}/auth`, userRoutes);
 app.use(`${basePath}/user/profile`, userProfileRoutes);
 app.use(`${basePath}/interactions`, interactionRoutes);
 app.use(`${basePath}/chat`, chatRoutes);

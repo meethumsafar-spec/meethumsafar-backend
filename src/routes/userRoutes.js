@@ -1,60 +1,20 @@
 import express from "express";
-
-import {
-  initRegistration,
-  verifyPhoneOtp,
-  resendPhoneOtp,
-  logout,
-} from "../controllers/userControllers.js";
-
+import { initRegistration, verifyPhoneOtp, resendPhoneOtp, logout, signInUsingOtp, SignInVerifyPhoneOtp, signIn } from "../controllers/userControllers.js";
 import userAuth from "../middleware/userAuth.js";
 
 const router = express.Router();
 
-/*
-|--------------------------------------------------------------------------
-| Registration
-|--------------------------------------------------------------------------
-*/
+router.post("/init-registration", initRegistration);
+router.post("/verify-phone", userAuth, verifyPhoneOtp);
+router.post("/resend-phone-otp", resendPhoneOtp);
 
-router.post(
-  "/init-registration",
-  initRegistration
-);
+// sign-in with email
+router.post("/email/sign-in", signIn);
 
-/*
-|--------------------------------------------------------------------------
-| Phone Verification
-|--------------------------------------------------------------------------
-*/
+// sign-in with phone
+router.post("/phone/sign-in", userAuth, signInUsingOtp);
+router.post("/phone/otp", userAuth, SignInVerifyPhoneOtp);
 
-router.post(
-  "/verify-phone",
-  userAuth,
-  verifyPhoneOtp
-);
-
-/*
-|--------------------------------------------------------------------------
-| Resend OTP
-|--------------------------------------------------------------------------
-*/
-
-router.post(
-  "/resend-phone-otp",
-  resendPhoneOtp
-);
-
-/*
-|--------------------------------------------------------------------------
-| Logout
-|--------------------------------------------------------------------------
-*/
-
-router.post(
-  "/logout",
-  userAuth,
-  logout
-);
+router.post("/logout", userAuth, logout);
 
 export default router;

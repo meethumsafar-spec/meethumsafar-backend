@@ -40,7 +40,7 @@ export const initRegistration = async (req, res) => {
 
     const user = await User.findOne({ phone });
 
-    if (user) {
+    if (user && user.profileStage === "complete") {
       return sendRes(
         res,
         400,
@@ -50,16 +50,26 @@ export const initRegistration = async (req, res) => {
     }
 
     const { code, expiresAt } = generateOtp(3);
+    console.log({ code, expiresAt });
 
-    const newUser = await User.create({
-      phone,
-      otp: {
-        code,
-        expiresAt,
-        attempts: 0,
+    const newUser = await User.findOneAndUpdate(
+      { phone },
+      {
+        $set: {
+          otp: {
+            code,
+            expiresAt,
+            attempts: 0,
+          },
+          isPhoneVerified: false,
+        },
       },
-      isPhoneVerified: false,
-    });
+      {
+        new: true,
+        upsert: true,
+        runValidators: true,
+      },
+    );
 
     /*
     |--------------------------------------------------------------------------
@@ -96,7 +106,7 @@ export const initRegistration = async (req, res) => {
       res,
       201,
       true,
-      "Registration initialized. OTP sent successfully."
+      "OTP sent successfully."
     );
   } catch (error) {
     logger.error(error);
@@ -327,6 +337,7 @@ export const verifyPhoneOtp = async (req, res) => {
     | Clear OTP after successful verification
     */
 
+    user.profileStage = "password";
     user.otp.code = null;
     user.otp.expiresAt = null;
     user.otp.attempts = 0;
@@ -515,6 +526,125 @@ export const signIn = async (req, res) => {
     sendRes(res, 500, false, "Internal server error");
   }
 };
+
+// TODO: Sign in using OTP
+
+export const signInUsingOtp = async (req, res) => {
+  try {
+    const { phone } = req.body || {};
+
+    if (!phone || !isValidPhoneNumber(phone)) {
+      return sendRes(res, 400, false, "Valid phone number is required");
+    }
+
+    const user = await User.findOne({ phone });
+
+    if (!user) {
+      return sendRes(res, 404, false, "User not found");
+    }
+
+    if (user.status !== "active") {
+      return sendRes(res, 403, false, "User account is not active");
+    }
+
+    const { code, expiresAt } = generateOtp();
+
+    user.otp = {
+      code,
+      expiresAt,
+      attempts: 0,
+    };
+
+    await user.save();
+
+    const token = generateToken({
+      id: user._id.toString(),
+      role: "user",
+      purpose: "phone_verification",
+    });
+
+    setAuthCookie(res, token);
+
+    // await sendSms(phone, code);
+
+    logger.info(
+      { userId: user._id.toString() },
+      "Sign in OTP generated"
+    );
+
+    return sendRes(res, 200, true, "OTP sent successfully");
+  } catch (error) {
+    logger.error(error);
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
+export const SignInVerifyPhoneOtp = async (req, res) => {
+  try {
+    const { code } = req.body || {};
+
+    if (!code || !/^\d{6}$/.test(code)) {
+      return sendRes(res, 400, false, "Valid OTP is required");
+    }
+
+    const { id, purpose } = req.user || {};
+
+    if (!id || purpose !== "phone_verification") {
+      return sendRes(res, 401, false, "Invalid verification session");
+    }
+
+    const user = await User.findById(id).select("+otp.code");
+
+    if (!user) {
+      return sendRes(res, 404, false, "User not found");
+    }
+
+    if (user.status !== "active") {
+      return sendRes(res, 403, false, "User account is not active");
+    }
+
+    if (!user.otp?.code || !user.otp?.expiresAt) {
+      return sendRes(res, 400, false, "OTP not found or expired");
+    }
+
+    if (user.otp.attempts >= 3) {
+      user.otp = undefined;
+      await user.save();
+      return sendRes(res, 429, false, "Too many invalid OTP attempts");
+    }
+
+    const isValid = verifyOtp(user.otp, code);
+
+    if (!isValid) {
+      user.otp.attempts += 1;
+      await user.save();
+      return sendRes(res, 400, false, "Invalid or expired OTP");
+    }
+
+    user.isPhoneVerified = true;
+    user.otp = undefined;
+    await user.save();
+
+    const accessToken = generateToken({
+      id: user._id.toString(),
+      role: "user",
+      purpose: "authentication",
+    });
+
+    setAuthCookie(res, accessToken);
+
+    logger.info(
+      { userId: user._id.toString() },
+      "Phone verification successful"
+    );
+
+    return sendRes(res, 200, true, "Phone number verified successfully");
+  } catch (error) {
+    logger.error(error);
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
 
 /*
 |--------------------------------------------------------------------------

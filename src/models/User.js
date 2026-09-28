@@ -44,6 +44,16 @@ const userSchema = new mongoose.Schema(
     },
 
     // ==============================
+    // Profile Stage
+    // ==============================
+
+    profileStage: {
+      type: String,
+      enum: ["init", "password", "gallery", "personal-info", "prompts", "complete"],
+      default: "init",
+    },
+
+    // ==============================
     // Account Status
     // ==============================
 
