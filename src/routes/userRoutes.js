@@ -12,7 +12,7 @@ router.post("/resend-phone-otp", resendPhoneOtp);
 router.post("/email/sign-in", signIn);
 
 // sign-in with phone
-router.post("/phone/sign-in", userAuth, signInUsingOtp);
+router.post("/phone/sign-in", signInUsingOtp);
 router.post("/phone/otp", userAuth, SignInVerifyPhoneOtp);
 
 router.post("/logout", userAuth, logout);

@@ -1,9 +1,11 @@
+import axios from "axios";
 import sendRes from "../utils/sendRes.js";
 import User from "../models/User.js";
 import UserProfile from "../models/profileSchema.js";
 import logger from "../utils/logger.js";
-import { uploadMultipleFiles } from "../services/s3_Service.js";
+import { getPresignedUrls, uploadMultipleFiles } from "../services/s3_Service.js";
 import { hashPassword, isValidPassword } from "../services/password.js";
+import useLocationService from "../services/location.js";
 
 // ============================================
 // Get Profile
@@ -11,15 +13,21 @@ import { hashPassword, isValidPassword } from "../services/password.js";
 
 export const getProfile = async (req, res) => {
     try {
-        const { id } = req.user || {};
-        if (!id) return sendRes(res, 401, false, "Authentication required");
+        const { id, purpose } = req.user || {};
+        if (!id || (!purpose || purpose === "phone_verification")) return sendRes(res, 401, false, "Authentication required");
 
         const user = await User.findById(id).select("-password -otp -refreshToken").lean();
         if (!user) return sendRes(res, 404, false, "User not found");
 
         const userProfile = await UserProfile.findOne({ userId: id }).lean();
 
-        return sendRes(res, 200, true, "User profile", { user, userProfile });
+        const signImages = await getPresignedUrls({ keys: userProfile?.images || [] });
+        const location = await useLocationService(userProfile?.location?.coordinates[1], userProfile?.location?.coordinates[0]);
+        const updatedProfile = { ...userProfile, images: signImages };
+        let newLocation = {};
+        if (location.status) newLocation = location.data;
+
+        return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation });
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");
@@ -188,13 +196,15 @@ export const handleLifeStyle = async (req, res) => {
         if (maritalStatus !== undefined) updateData["lifestyle.maritalStatus"] = maritalStatus;
 
         if (Object.keys(updateData).length === 0) return sendRes(res, 400, false, "No fields provided to update");
-
+        const user = await User.findById(id).select("-password -otp -refreshToken");
+        if (!user) return sendRes(res, 404, false, "User not found");
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $set: { userId: id, ...updateData } },
             { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
-
+        if (user?.profileStage !== "complete") user.profileStage = "prompts";
+        await user.save();
         return sendRes(res, 200, true, "Lifestyle updated successfully", userProfile);
     } catch (error) {
         logger.error(error);
@@ -228,7 +238,14 @@ export const handleUpdateLocation = async (req, res) => {
             { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
 
-        return sendRes(res, 200, true, "Location updated successfully", userProfile);
+        const location = await useLocationService(lat, lng);
+        let newLocation = {};
+        if(location.status) newLocation = location.data;
+
+        return sendRes(res, 200, true, "Location updated successfully", {
+            profile: userProfile, 
+            location: newLocation
+        });
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");
@@ -259,13 +276,15 @@ export const handleUpdatePrompts = async (req, res) => {
 
         const longPrompt = cleanedPrompts.some((prompt) => prompt.description.length > 180);
         if (longPrompt) return sendRes(res, 400, false, "Prompt description cannot exceed 180 characters");
-
+        const user = await User.findById(id).select("-password -otp -refreshToken");
+        if (!user) return sendRes(res, 404, false, "User not found");
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $set: { userId: id, prompts: cleanedPrompts, status: "active" } },
             { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
-
+        if (user.profileStage !== "complete") user.profileStage = "complete";
+        await user.save();
         return sendRes(res, 200, true, "Prompts updated successfully", userProfile);
     } catch (error) {
         logger.error(error);
@@ -320,7 +339,7 @@ export const handleUploadProfileImages = async (req, res) => {
 
         const keys = await uploadMultipleFiles({
             files: req.files,
-            folder: `profiles/${id}`,
+            folder: `dating/profiles/${id}`,
         });
 
         const user = await User.findById(id).select("-password -otp -refreshToken");
@@ -332,7 +351,7 @@ export const handleUploadProfileImages = async (req, res) => {
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $push: { images: { $each: keys } } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { new: true, upsert: true, runValidators: false, setDefaultsOnInsert: true }
         );
 
         await user.save();

@@ -80,7 +80,7 @@ export const initRegistration = async (req, res) => {
     const accessToken = generateToken({
       id: newUser._id.toString(),
       role: "user",
-      purpose: "phone_verification",
+      purpose: "account_verification",
     });
 
     setAuthCookie(res, accessToken);
@@ -486,26 +486,25 @@ export const signIn = async (req, res) => {
     }
 
     const isValidPhone = isValidPhoneNumber(username);
-    const isValidEmail = isValidEmail(username);
+    const isEmail = isValidEmail(username);
 
-    if (!isValidPhone && !isValidEmail) {
+    if (!isValidPhone && !isEmail) {
       return sendRes(res, 400, false, "Invalid username");
     }
 
     const validPassword = isValidPassword(password);
 
     if (!validPassword) {
-      return sendRes(res, 400, false, "Invalid password");
+      return sendRes(res, 400, false, "Invalid password-");
     }
 
     const user = isValidPhone
-      ? await User.findOne({ phone: username })
-      : await User.findOne({ email: username });
+    ? await User.findOne({ phone: username }).select("password _id")
+    : await User.findOne({ email: username }).select("password _id");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
     }
-
     const isPasswordValid = await validatePassword(password, user.password);
 
     if (!isPasswordValid) {
@@ -515,6 +514,7 @@ export const signIn = async (req, res) => {
     const accessToken = generateToken({
       id: user._id.toString(),
       role: "user",
+      purpose: "grant_access",
     });
 
     setAuthCookie(res, accessToken);
@@ -528,7 +528,6 @@ export const signIn = async (req, res) => {
 };
 
 // TODO: Sign in using OTP
-
 export const signInUsingOtp = async (req, res) => {
   try {
     const { phone } = req.body || {};
@@ -593,7 +592,7 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
       return sendRes(res, 401, false, "Invalid verification session");
     }
 
-    const user = await User.findById(id).select("+otp.code");
+    const user = await User.findById(id).select("otp status");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
@@ -610,6 +609,7 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
     if (user.otp.attempts >= 3) {
       user.otp = undefined;
       await user.save();
+      removeAuthCookie(res);
       return sendRes(res, 429, false, "Too many invalid OTP attempts");
     }
 
@@ -628,7 +628,7 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
     const accessToken = generateToken({
       id: user._id.toString(),
       role: "user",
-      purpose: "authentication",
+      purpose: "grant_access",
     });
 
     setAuthCookie(res, accessToken);

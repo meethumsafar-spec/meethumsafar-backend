@@ -1,9 +1,5 @@
 import mongoose from "mongoose";
 
-// ============================================
-// Profile Prompt Schema
-// ============================================
-
 const promptSchema = new mongoose.Schema(
   {
     heading: {
@@ -11,7 +7,6 @@ const promptSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
-
     description: {
       type: String,
       required: true,
@@ -24,16 +19,8 @@ const promptSchema = new mongoose.Schema(
   }
 );
 
-// ============================================
-// Profile Schema
-// ============================================
-
 const profileSchema = new mongoose.Schema(
   {
-    // ==========================================
-    // User Reference
-    // ==========================================
-
     userId: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -42,19 +29,10 @@ const profileSchema = new mongoose.Schema(
       index: true,
     },
 
-    // ==========================================
-    // Profile Images
-    // S3 Object Keys
-    // ==========================================
-
     images: {
       type: [String],
       default: [],
     },
-
-    // ==========================================
-    // Basic Information
-    // ==========================================
 
     fullName: {
       type: String,
@@ -77,13 +55,7 @@ const profileSchema = new mongoose.Schema(
 
     gender: {
       type: String,
-      enum: [
-        "male",
-        "female",
-        "non-binary",
-        "other",
-        "prefer-not-to-say",
-      ],
+      enum: ["male", "female", "non-binary", "other", "prefer-not-to-say"],
       default: null,
     },
 
@@ -93,59 +65,35 @@ const profileSchema = new mongoose.Schema(
       default: null,
     },
 
-    // ==========================================
-    // Geo Location
-    // ==========================================
-    // GeoJSON Point
-    //
-    // coordinates:
-    // [longitude, latitude]
-    //
-    // Example:
-    // {
-    //   type: "Point",
-    //   coordinates: [77.1025, 28.7041]
-    // }
-    // ==========================================
-
     location: {
       type: {
         type: String,
         enum: ["Point"],
-        required: false,
+        default: "Point",
       },
-
       coordinates: {
         type: [Number],
-        required: false,
+        default: [77.1025, 28.7041],
         validate: {
-          validator: function (coordinates) {
-            if (!coordinates || coordinates.length === 0) {
-              return true;
-            }
-
-            if (coordinates.length !== 2) {
-              return false;
-            }
+          validator: (coordinates) => {
+            if (!coordinates) return true;
+            if (coordinates.length !== 2) return false;
 
             const [longitude, latitude] = coordinates;
 
             return (
+              Number.isFinite(longitude) &&
+              Number.isFinite(latitude) &&
               longitude >= -180 &&
               longitude <= 180 &&
               latitude >= -90 &&
               latitude <= 90
             );
           },
-          message:
-            "Location coordinates must be [longitude, latitude] with valid values.",
+          message: "Location coordinates must be [longitude, latitude] with valid values.",
         },
       },
     },
-
-    // ==========================================
-    // Profession
-    // ==========================================
 
     profession: {
       type: String,
@@ -159,18 +107,10 @@ const profileSchema = new mongoose.Schema(
       default: null,
     },
 
-    // ==========================================
-    // Interests
-    // ==========================================
-
     interests: {
       type: [String],
       default: [],
     },
-
-    // ==========================================
-    // Dating Preferences
-    // ==========================================
 
     lookingFor: {
       type: [String],
@@ -182,60 +122,43 @@ const profileSchema = new mongoose.Schema(
       default: [],
     },
 
-    // ==========================================
-    // Lifestyle
-    // ==========================================
-
     lifestyle: {
       drinking: {
         type: String,
-        default: null,
         trim: true,
+        default: null,
       },
-
       smoking: {
         type: String,
-        default: null,
         trim: true,
+        default: null,
       },
-
       workout: {
         type: String,
-        default: null,
         trim: true,
+        default: null,
       },
-
       kids: {
         type: String,
-        default: null,
         trim: true,
+        default: null,
       },
-
       familyPlans: {
         type: String,
-        default: null,
         trim: true,
+        default: null,
       },
-
       maritalStatus: {
         type: String,
-        default: null,
         trim: true,
+        default: null,
       },
     },
-
-    // ==========================================
-    // Profile Prompts
-    // ==========================================
 
     prompts: {
       type: [promptSchema],
       default: [],
     },
-
-    // ==========================================
-    // Profile Status
-    // ==========================================
 
     status: {
       type: String,
@@ -243,23 +166,12 @@ const profileSchema = new mongoose.Schema(
       default: "draft",
     },
   },
-
   {
     timestamps: true,
   }
 );
 
-// ============================================
-// Geo Location Index
-// ============================================
-
-profileSchema.index({
-  location: "2dsphere",
-});
-
-// ============================================
-// Model
-// ============================================
+profileSchema.index({ location: "2dsphere" });
 
 const Profile = mongoose.model("Profile", profileSchema);
 
