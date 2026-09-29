@@ -3,7 +3,7 @@ import sendRes from "../utils/sendRes.js";
 import User from "../models/User.js";
 import UserProfile from "../models/profileSchema.js";
 import logger from "../utils/logger.js";
-import { getPresignedUrls, uploadMultipleFiles } from "../services/s3_Service.js";
+import { getPresignedUrls, uploadMultipleFiles, deleteMultipleFiles } from "../services/s3_Service.js";
 import { hashPassword, isValidPassword } from "../services/password.js";
 import useLocationService from "../services/location.js";
 
@@ -43,12 +43,17 @@ export const handleUpdateBasicDetails = async (req, res) => {
         const { id } = req.user || {};
         if (!id) return sendRes(res, 401, false, "Authentication required");
 
-        const { fullName, email, dob, gender, height } = req.body || {};
+        const { fullName, about, email, dob, gender, height } = req.body || {};
         const updateData = {};
 
         if (fullName !== undefined) {
             if (typeof fullName !== "string" || !fullName.trim()) return sendRes(res, 400, false, "Full name is required");
             updateData.fullName = fullName.trim();
+        }
+
+        if (about !== undefined) {
+            if (typeof about !== "string" || !about.trim()) return sendRes(res, 400, false, "About is required");
+            updateData.about = about.trim();
         }
 
         if (email !== undefined) {
@@ -333,33 +338,104 @@ export const handleUpdatePassword = async (req, res) => {
 export const handleUploadProfileImages = async (req, res) => {
     try {
         const { id } = req.user || {};
+
         if (!id) return sendRes(res, 401, false, "Authentication required");
 
-        if (!req.files?.length) return sendRes(res, 400, false, "Images are required");
+        const removeKeys = req.body?.removeKeys
+            ? JSON.parse(req.body.removeKeys)
+            : [];
 
-        const keys = await uploadMultipleFiles({
-            files: req.files,
-            folder: `dating/profiles/${id}`,
-        });
+        if (!Array.isArray(removeKeys)) {
+            return sendRes(res, 400, false, "Invalid removeKeys");
+        }
 
         const user = await User.findById(id).select("-password -otp -refreshToken");
+
         if (!user) return sendRes(res, 404, false, "User not found");
 
-        if (user.profileStage !== "complete") user.profileStage = "personal-info";
-        
+        const userProfile = await UserProfile.findOne({ userId: id });
 
-        const userProfile = await UserProfile.findOneAndUpdate(
-            { userId: id },
-            { $push: { images: { $each: keys } } },
-            { new: true, upsert: true, runValidators: false, setDefaultsOnInsert: true }
+        const existingImages = userProfile?.images || [];
+
+        const validRemoveKeys = removeKeys.filter((key) =>
+            existingImages.includes(key),
         );
 
-        await user.save();
-        
-        return sendRes(res, 200, true, "Profile images uploaded successfully", {
-            keys,
-            profile: userProfile,
-        });
+        const remainingImages = existingImages.filter(
+            (key) => !validRemoveKeys.includes(key),
+        );
+
+        const newFiles = req.files || [];
+
+        if (!newFiles.length && !validRemoveKeys.length) {
+            return sendRes(
+                res,
+                400,
+                false,
+                "Please add or remove at least one image",
+            );
+        }
+
+        if (remainingImages.length + newFiles.length > 6) {
+            return sendRes(
+                res,
+                400,
+                false,
+                `You can have a maximum of 6 profile images. You currently have ${remainingImages.length} image${remainingImages.length === 1 ? "" : "s"}.`,
+            );
+        }
+
+        let newKeys = [];
+
+        if (newFiles.length) {
+            newKeys = await uploadMultipleFiles({
+                files: newFiles,
+                folder: `dating/profiles/${id}`,
+            });
+        }
+
+        const images = [...remainingImages, ...newKeys];
+
+        const updatedProfile = await UserProfile.findOneAndUpdate(
+            { userId: id },
+            {
+                $set: {
+                    images,
+                },
+            },
+            {
+                new: true,
+                upsert: true,
+                runValidators: false,
+                setDefaultsOnInsert: true,
+            },
+        );
+
+        if (validRemoveKeys.length) {
+            await deleteMultipleFiles({
+                keys: validRemoveKeys,
+            });
+        }
+
+        if (user.profileStage !== "complete") {
+            user.profileStage = "personal-info";
+            await user.save();
+        }
+
+        const signImages = await getPresignedUrls({ keys: images });
+
+        return sendRes(
+            res,
+            200,
+            true,
+            "Profile images updated successfully",
+            {
+                keys: newKeys,
+                removedKeys: validRemoveKeys,
+                profile: updatedProfile,
+                images: signImages,
+            },
+        );
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");

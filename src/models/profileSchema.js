@@ -41,6 +41,12 @@ const profileSchema = new mongoose.Schema(
       maxlength: 100,
     },
 
+    about: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
     email: {
       type: String,
       trim: true,

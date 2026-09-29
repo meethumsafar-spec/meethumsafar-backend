@@ -13,6 +13,7 @@ import userProfileRoutes from "./routes/profileRoutes.js";
 import interactionRoutes from "./routes/interactionRoutes.js";
 import chatRoutes from "./routes/chatRoutes.js";
 import appRoutes from "./routes/appRoutes.js";
+import helpRoutes from "./routes/helpRoutes.js";
 
 const app = express();
 
@@ -129,6 +130,7 @@ app.use(`${basePath}/user/profile`, userProfileRoutes);
 app.use(`${basePath}/interactions`, interactionRoutes);
 app.use(`${basePath}/chat`, chatRoutes);
 app.use(`${basePath}/app`, appRoutes);
+app.use(`${basePath}/help`, helpRoutes);
 
 
 /*
