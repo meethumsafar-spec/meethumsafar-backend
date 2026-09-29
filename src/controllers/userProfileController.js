@@ -2,6 +2,7 @@ import axios from "axios";
 import sendRes from "../utils/sendRes.js";
 import User from "../models/User.js";
 import UserProfile from "../models/profileSchema.js";
+import Preferences from "../models/Preferences.js";
 import logger from "../utils/logger.js";
 import { getPresignedUrls, uploadMultipleFiles, deleteMultipleFiles } from "../services/s3_Service.js";
 import { hashPassword, isValidPassword } from "../services/password.js";
@@ -20,6 +21,7 @@ export const getProfile = async (req, res) => {
         if (!user) return sendRes(res, 404, false, "User not found");
 
         const userProfile = await UserProfile.findOne({ userId: id }).lean();
+        const profilePreferences = await Preferences.findOne({ userId: id }).lean();
 
         const signImages = await getPresignedUrls({ keys: userProfile?.images || [] });
         const location = await useLocationService(userProfile?.location?.coordinates[1], userProfile?.location?.coordinates[0]);
@@ -27,7 +29,7 @@ export const getProfile = async (req, res) => {
         let newLocation = {};
         if (location.status) newLocation = location.data;
 
-        return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation });
+        return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation, preferences: profilePreferences });
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");
@@ -330,6 +332,116 @@ export const handleUpdatePassword = async (req, res) => {
     }
 };
 
+export const handlePreferences = async (req, res) => {
+  try {
+    const {id: userId} = req.user || {};
+
+    if (!userId) return sendRes(res, 401, false, 'Authentication required');
+
+    const profile = await UserProfile.findOne({userId}).select('_id');
+
+    if (!profile) return sendRes(res, 404, false, 'Profile not found');
+
+    const allowedFields = [
+      'showMeOnDiscovery',
+      'maxDistanceMin',
+      'maxDistanceMax',
+      'preferredAgeMin',
+      'preferredAgeMax',
+      'newMatchesNotification',
+      'messageNotification',
+      'incognitoMode',
+      'onlineStatus',
+      'smartPhotoMode',
+      'hideMyAge',
+      'hideMyDistance',
+    ];
+
+    const updates = Object.fromEntries(
+      allowedFields
+        .filter(field => req.body?.[field] !== undefined)
+        .map(field => [field, req.body[field]]),
+    );
+
+    if (!Object.keys(updates).length) {
+      return sendRes(res, 400, false, 'At least one preference is required');
+    }
+
+    let preferences = await Preferences.findOne({
+      userId,
+      profileId: profile._id,
+    });
+
+    if (!preferences) {
+      preferences = new Preferences({
+        userId,
+        profileId: profile._id,
+        ...updates,
+      });
+    } else {
+      Object.assign(preferences, updates);
+    }
+
+    if (
+      preferences.maxDistanceMin < 0 ||
+      preferences.maxDistanceMin > 100 ||
+      preferences.maxDistanceMax < 0 ||
+      preferences.maxDistanceMax > 100
+    ) {
+      return sendRes(res, 400, false, 'Distance must be between 0 and 100');
+    }
+
+    if (preferences.maxDistanceMin >= preferences.maxDistanceMax) {
+      return sendRes(
+        res,
+        400,
+        false,
+        'Minimum distance must be less than maximum distance',
+      );
+    }
+
+    if (
+      preferences.preferredAgeMin < 18 ||
+      preferences.preferredAgeMin > 60 ||
+      preferences.preferredAgeMax < 18 ||
+      preferences.preferredAgeMax > 60
+    ) {
+      return sendRes(
+        res,
+        400,
+        false,
+        'Preferred age must be between 18 and 60',
+      );
+    }
+
+    if (preferences.preferredAgeMin > preferences.preferredAgeMax) {
+      return sendRes(
+        res,
+        400,
+        false,
+        'Minimum preferred age cannot be greater than maximum preferred age',
+      );
+    }
+
+    await preferences.save();
+
+    return sendRes(
+      res,
+      200,
+      true,
+      'Preferences updated successfully',
+      preferences,
+    );
+  } catch (error) {
+    logger.error(error);
+    return sendRes(
+      res,
+      500,
+      false,
+      error.message || 'Internal server error',
+    );
+  }
+};
 
 // ============================================
 // Update Images

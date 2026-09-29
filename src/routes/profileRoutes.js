@@ -10,7 +10,8 @@ import {
     handleUpdateLocation,
     handleUpdatePrompts,
     handleUploadProfileImages,
-    handleUpdatePassword
+    handleUpdatePassword,
+    handlePreferences
 } from "../controllers/userProfileController.js";
 import { uploadMultiple } from "../middleware/upload.js";
 
@@ -25,6 +26,7 @@ router.patch("/lifestyle", userAuth, handleLifeStyle);
 router.patch("/location", userAuth, handleUpdateLocation);
 router.patch("/prompts", userAuth, handleUpdatePrompts);
 router.patch("/password", userAuth, handleUpdatePassword);
+router.patch("/preference", userAuth, handlePreferences);
 router.post("/images", userAuth, uploadMultiple("images", 6), handleUploadProfileImages);
 
 export default router;
