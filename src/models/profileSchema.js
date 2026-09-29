@@ -166,6 +166,11 @@ const profileSchema = new mongoose.Schema(
       default: [],
     },
 
+    profileVerified: {
+      type: Boolean,
+      default: false,
+    },
+
     status: {
       type: String,
       enum: ["active", "draft", "deleted"],

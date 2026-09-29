@@ -1,16 +1,21 @@
 import mongoose from "mongoose";
+import User from "../models/User.js";
 import Profile from "../models/profileSchema.js";
+import Preferences from "../models/Preferences.js";
 import Interaction from "../models/Interaction.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
 import axios from "axios";
 import { sendSms } from "../services/twilioService.js";
+import { calculateAge, formatDistance } from "../utils/helper.js";
+import { getPresignedUrl, getPresignedUrls } from "../services/s3_Service.js";
 
 const MIN_DISTANCE = 1;
 const MAX_DISTANCE = 100;
 const DEFAULT_DISTANCE = 5;
 const PROFILE_LIMIT = 20;
 const ONLINE_WINDOW = 5 * 60 * 1000;
+const PAGE_SIZE = 10;
 
 export const handleGetProfiles = async (req, res) => {
   try {
@@ -242,6 +247,444 @@ export const handleGetProfiles = async (req, res) => {
         stack: error.stack,
       },
       "Failed to fetch profiles"
+    );
+
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
+export const handleGetSingleProfile = async (req, res) => {
+  try {
+    const {profileId} = req.params;
+    const userId = req.user?.id;
+
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+      return sendRes(res, 401, false, "Unauthorized");
+    }
+
+    if (!profileId || !mongoose.Types.ObjectId.isValid(profileId)) {
+      return sendRes(res, 400, false, "Invalid profile id");
+    }
+
+    const currentProfile = await Profile.findOne({
+      userId,
+      status: "active",
+    })
+      .select("location")
+      .lean();
+
+    if (!currentProfile?.location?.coordinates?.length) {
+      return sendRes(res, 400, false, "Your location is not available");
+    }
+
+    const [longitude, latitude] = currentProfile.location.coordinates;
+
+    const profiles = await Profile.aggregate([
+      {
+        $geoNear: {
+          near: {
+            type: "Point",
+            coordinates: [longitude, latitude],
+          },
+          key: "location",
+          distanceField: "distanceMeters",
+          spherical: true,
+          query: {
+            _id: new mongoose.Types.ObjectId(profileId),
+            status: "active",
+            userId: {
+              $ne: new mongoose.Types.ObjectId(userId),
+            },
+          },
+        },
+      },
+      {
+        $lookup: {
+          from: User.collection.name,
+          localField: "userId",
+          foreignField: "_id",
+          pipeline: [
+            {
+              $match: {
+                status: "active",
+              },
+            },
+            {
+              $project: {
+                socketId: 1,
+              },
+            },
+          ],
+          as: "user",
+        },
+      },
+      {
+        $unwind: "$user",
+      },
+      {
+        $addFields: {
+          age: {
+            $cond: [
+              {$ne: ["$dob", null]},
+              {
+                $dateDiff: {
+                  startDate: "$dob",
+                  endDate: "$$NOW",
+                  unit: "year",
+                },
+              },
+              null,
+            ],
+          },
+          distance: {
+            $divide: ["$distanceMeters", 1000],
+          },
+        },
+      },
+      {
+        $project: {
+          userId: 1,
+          images: 1,
+          fullName: 1,
+          about: 1,
+          dob: 1,
+          gender: 1,
+          height: 1,
+          profession: 1,
+          professionDetails: 1,
+          interests: 1,
+          lookingFor: 1,
+          whatImReallyInto: 1,
+          lifestyle: 1,
+          prompts: 1,
+          profileVerified: 1,
+          age: 1,
+          distance: 1,
+          "user.socketId": 1,
+        },
+      },
+    ]);
+
+    const profile = profiles[0];
+
+    if (!profile) {
+      return sendRes(res, 404, false, "Profile not found");
+    }
+
+    const images = Array.isArray(profile.images)
+      ? await getPresignedUrls({ keys: profile.images })
+      : [];
+
+    const distance = Number(profile.distance || 0);
+
+    const online = Boolean(
+      profile.user?.socketId &&
+        profile.user.socketId.trim(),
+    );
+
+    return sendRes(
+      res,
+      200,
+      true,
+      "Profile fetched successfully",
+      {
+        id: profile._id,
+        userId: profile.userId,
+        fullName: profile.fullName,
+        about: profile.about,
+        dob: profile.dob,
+        age: profile.age,
+        gender: profile.gender,
+        height: profile.height,
+        profession: profile.profession,
+        professionDetails: profile.professionDetails,
+        interests: profile.interests,
+        lookingFor: profile.lookingFor,
+        whatImReallyInto: profile.whatImReallyInto,
+        lifestyle: profile.lifestyle,
+        prompts: profile.prompts,
+        images,
+        profileVerified: Boolean(profile.profileVerified),
+        online,
+        distance: Number(distance.toFixed(1)),
+        display_distance: formatDistance(distance),
+      },
+    );
+  } catch (error) {
+    logger.error(
+      {
+        error: error.message,
+        stack: error.stack,
+      },
+      "Failed to fetch single profile",
+    );
+
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
+export const handleNearbyProfiles = async (req, res) => {
+  try {
+    const userId = req.user?.id;
+
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+      return sendRes(res, 401, false, "Unauthorized");
+    }
+
+    const {cursor} = req.query;
+
+    const [profile, preferences] = await Promise.all([
+      Profile.findOne({userId}).select("location").lean(),
+      Preferences.findOne({userId}).lean(),
+    ]);
+
+    if (!profile?.location?.coordinates?.length) {
+      return sendRes(res, 400, false, "Your location is not available");
+    }
+
+    if (preferences?.showMeOnDiscovery === false) {
+      return sendRes(res, 200, true, "Nearby profiles fetched successfully", {
+        profiles: [],
+        nextCursor: null,
+        hasMore: false,
+      });
+    }
+
+    const [longitude, latitude] = profile.location.coordinates;
+
+    const maxDistance = Number(preferences?.maxDistanceMax ?? 50);
+    const minAge = Number(preferences?.preferredAgeMin ?? 18);
+    const maxAge = Number(preferences?.preferredAgeMax ?? 60);
+
+    if (
+      !Number.isFinite(longitude) ||
+      !Number.isFinite(latitude) ||
+      longitude < -180 ||
+      longitude > 180 ||
+      latitude < -90 ||
+      latitude > 90
+    ) {
+      return sendRes(res, 400, false, "Invalid location");
+    }
+
+    if (
+      !Number.isFinite(maxDistance) ||
+      maxDistance <= 0 ||
+      !Number.isFinite(minAge) ||
+      !Number.isFinite(maxAge) ||
+      minAge > maxAge
+    ) {
+      return sendRes(res, 400, false, "Invalid discovery preferences");
+    }
+
+    let decodedCursor = null;
+
+    if (cursor) {
+      try {
+        decodedCursor = JSON.parse(
+          Buffer.from(cursor, "base64url").toString("utf8"),
+        );
+
+        if (
+          !decodedCursor ||
+          !Number.isFinite(Number(decodedCursor.distance)) ||
+          !mongoose.Types.ObjectId.isValid(decodedCursor.id)
+        ) {
+          return sendRes(res, 400, false, "Invalid cursor");
+        }
+
+        decodedCursor.distance = Number(decodedCursor.distance);
+      } catch {
+        return sendRes(res, 400, false, "Invalid cursor");
+      }
+    }
+
+    const pipeline = [
+      {
+        $geoNear: {
+          near: {
+            type: "Point",
+            coordinates: [longitude, latitude],
+          },
+          key: "location",
+          distanceField: "distanceMeters",
+          spherical: true,
+          minDistance: 0,
+          maxDistance: maxDistance * 1000,
+          query: {
+            userId: {
+              $ne: new mongoose.Types.ObjectId(userId),
+            },
+            status: "active",
+          },
+        },
+      },
+      {
+        $addFields: {
+          age: {
+            $cond: [
+              {$ne: ["$dob", null]},
+              {
+                $dateDiff: {
+                  startDate: "$dob",
+                  endDate: "$$NOW",
+                  unit: "year",
+                },
+              },
+              null,
+            ],
+          },
+          distance: {
+            $divide: ["$distanceMeters", 1000],
+          },
+        },
+      },
+      {
+        $match: {
+          dob: {$ne: null},
+          age: {
+            $gte: minAge,
+            $lte: maxAge,
+          },
+        },
+      },
+      {
+        $lookup: {
+          from: User.collection.name,
+          localField: "userId",
+          foreignField: "_id",
+          pipeline: [
+            {
+              $match: {
+                status: "active",
+              },
+            },
+            {
+              $project: {
+                _id: 1,
+                socketId: 1,
+              },
+            },
+          ],
+          as: "user",
+        },
+      },
+      {
+        $unwind: "$user",
+      },
+    ];
+
+    if (decodedCursor) {
+      pipeline.push({
+        $match: {
+          $or: [
+            {
+              distance: {
+                $gt: decodedCursor.distance,
+              },
+            },
+            {
+              distance: decodedCursor.distance,
+              _id: {
+                $gt: new mongoose.Types.ObjectId(decodedCursor.id),
+              },
+            },
+          ],
+        },
+      });
+    }
+
+    pipeline.push(
+      {
+        $sort: {
+          distance: 1,
+          _id: 1,
+        },
+      },
+      {
+        $limit: PAGE_SIZE + 1,
+      },
+      {
+        $project: {
+          _id: 1,
+          fullName: 1,
+          images: 1,
+          online: {
+            $and: [
+              {$ne: ["$user.socketId", null]},
+              {$ne: ["$user.socketId", ""]},
+            ],
+          },
+          profileVerified: 1,
+          age: 1,
+          distance: 1,
+        },
+      },
+    );
+
+    const profiles = await Profile.aggregate(pipeline);
+
+    const hasMore = profiles.length > PAGE_SIZE;
+    const pageProfiles = hasMore
+      ? profiles.slice(0, PAGE_SIZE)
+      : profiles;
+
+    const data = await Promise.all(
+      pageProfiles.map(async (item) => {
+        const distance = Number(item.distance || 0);
+        const firstImage = Array.isArray(item.images)
+          ? item.images[0]
+          : null;
+
+        let profileImage = null;
+
+        if (firstImage) {
+          profileImage = await getPresignedUrl({ key: firstImage });
+        }
+
+        return {
+          id: item._id,
+          fullName: item.fullName,
+          profileImage,
+          online: Boolean(item.online),
+          profileVerified: Boolean(item.profileVerified),
+          age: item.age,
+          distance: Number(distance.toFixed(1)),
+          display_distance: formatDistance(distance),
+        };
+      }),
+    );
+
+    const lastProfile = pageProfiles[pageProfiles.length - 1];
+
+    const nextCursor =
+      hasMore && lastProfile
+        ? Buffer.from(
+            JSON.stringify({
+              distance: Number(lastProfile.distance),
+              id: lastProfile._id.toString(),
+            }),
+          ).toString("base64url")
+        : null;
+
+    return sendRes(
+      res,
+      200,
+      true,
+      "Nearby profiles fetched successfully",
+      {
+        profiles: data,
+        nextCursor,
+        hasMore,
+      },
+    );
+  } catch (error) {
+    logger.error(
+      {
+        error: error.message,
+        stack: error.stack,
+      },
+      "Failed to fetch nearby profiles",
     );
 
     return sendRes(res, 500, false, "Internal server error");
