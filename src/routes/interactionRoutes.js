@@ -7,6 +7,6 @@ const router = express.Router();
 // Dating interaction routes
 router.post("/like", userAuth, handleLike);
 router.post("/reject", userAuth, handleReject);
-router.post("/superlike", userAuth, handleSuperlike);
+router.post("/super-like", userAuth, handleSuperlike);
 
 export default router;

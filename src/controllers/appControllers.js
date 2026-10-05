@@ -10,7 +10,7 @@ import { sendSms } from "../services/twilioService.js";
 import { calculateAge, formatDistance } from "../utils/helper.js";
 import { getPresignedUrl, getPresignedUrls } from "../services/s3_Service.js";
 
-const MIN_DISTANCE = 1;
+const MIN_DISTANCE = 0.1;
 const MAX_DISTANCE = 100;
 const DEFAULT_DISTANCE = 5;
 const PROFILE_LIMIT = 20;
@@ -31,9 +31,16 @@ export const handleGetProfiles = async (req, res) => {
       distance = DEFAULT_DISTANCE,
       onlyOnline = false,
       onlyVerified = false,
+      page = 1,
+      limit = PROFILE_LIMIT,
     } = req.body || {};
 
     const userId = new mongoose.Types.ObjectId(id);
+
+    // Parse and validate pagination parameters
+    const pageNumber = Math.max(1, Number(page) || 1);
+    const pageLimit = Math.max(1, Math.min(Number(limit) || PROFILE_LIMIT, 50));
+    const skip = (pageNumber - 1) * pageLimit;
 
     // Validate distance
     let searchDistance = Number(distance);
@@ -44,9 +51,9 @@ export const handleGetProfiles = async (req, res) => {
 
     searchDistance = Math.max(MIN_DISTANCE, Math.min(searchDistance, MAX_DISTANCE));
 
-    // Get current user's location
+    // Get current user's profile and location
     const currentProfile = await Profile.findOne({ userId })
-      .select("location")
+      .select("location _id")
       .lean();
 
     if (!currentProfile?.location?.coordinates?.length) {
@@ -55,19 +62,9 @@ export const handleGetProfiles = async (req, res) => {
 
     const [longitude, latitude] = currentProfile.location.coordinates;
 
-    // Get users already interacted with
-    const interactions = await Interaction.find({
-      fromUserId: userId,
-    })
-      .select("toUserId")
-      .lean();
-
-    const excludedUserIds = interactions.map((item) => item.toUserId);
-    excludedUserIds.push(userId);
-
-    // Base profile filters
-    const matchQuery = {
-      userId: { $nin: excludedUserIds },
+    // Base profile filters for $geoNear stage
+    const geoQuery = {
+      _id: { $ne: currentProfile._id }, // Exclude self
       status: "active",
     };
 
@@ -76,11 +73,11 @@ export const handleGetProfiles = async (req, res) => {
       const genders = Array.isArray(gender) ? gender : [gender];
 
       if (genders.length) {
-        matchQuery.gender = { $in: genders };
+        geoQuery.gender = { $in: genders };
       }
     }
 
-    // Age filter
+    // Age filter validation & configuration
     if (minAge !== undefined || maxAge !== undefined) {
       const minAgeNumber = Number(minAge);
       const maxAgeNumber = Number(maxAge);
@@ -123,121 +120,180 @@ export const handleGetProfiles = async (req, res) => {
         dobQuery.$gte = minDob;
       }
 
-      matchQuery.dob = dobQuery;
+      geoQuery.dob = dobQuery;
     }
 
-    // Automatically increase distance until enough profiles are found
-    let profiles = [];
-    let actualDistance = searchDistance;
+    const onlineSince = new Date(Date.now() - ONLINE_WINDOW);
 
-    while (actualDistance <= MAX_DISTANCE && profiles.length < PROFILE_LIMIT) {
-      const onlineSince = new Date(Date.now() - ONLINE_WINDOW);
-
-      const pipeline = [
-        {
-          $geoNear: {
-            near: {
-              type: "Point",
-              coordinates: [longitude, latitude],
+    // Build the scalable aggregation pipeline using database-level anti-joins for exclusion
+    const pipeline = [
+      {
+        $geoNear: {
+          near: {
+            type: "Point",
+            coordinates: [longitude, latitude],
+          },
+          key: "location",
+          distanceField: "distance",
+          maxDistance: searchDistance * 1000,
+          spherical: true,
+          query: geoQuery,
+        },
+      },
+      // Scalable Anti-Join Lookup to exclude already interacted or mutually rejected profiles
+      {
+        $lookup: {
+          from: "interactions",
+          let: { targetProfileId: "$_id" },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $or: [
+                    // Exclude profiles the current user has already acted on (like, superlike, reject)
+                    {
+                      $and: [
+                        { $eq: ["$fromUserId", currentProfile._id] },
+                        { $eq: ["$toUserId", "$$targetProfileId"] },
+                      ],
+                    },
+                    // Exclude profiles that rejected the current user (mutual exclusion)
+                    {
+                      $and: [
+                        { $eq: ["$fromUserId", "$$targetProfileId"] },
+                        { $eq: ["$toUserId", currentProfile._id] },
+                        { $eq: ["$type", "reject"] },
+                      ],
+                    },
+                  ],
+                },
+              },
             },
-            key: "location",
-            distanceField: "distance",
-            maxDistance: actualDistance * 1000,
-            spherical: true,
-            query: matchQuery,
-          },
+            { $limit: 1 },
+          ],
+          as: "interactionCheck",
         },
-        {
-          $lookup: {
-            from: "users",
-            localField: "userId",
-            foreignField: "_id",
-            as: "user",
-          },
+      },
+      // Filter out candidates that have a matched interaction record
+      {
+        $match: {
+          interactionCheck: { $size: 0 },
         },
-        {
-          $unwind: "$user",
+      },
+      {
+        $lookup: {
+          from: "users",
+          localField: "userId",
+          foreignField: "_id",
+          as: "user",
         },
-        {
-          $match: {
-            "user.status": "active",
-          },
+      },
+      {
+        $unwind: "$user",
+      },
+      {
+        $match: {
+          "user.status": "active",
         },
-      ];
+      },
+    ];
 
-      // Online filter
-      if (onlyOnline === true || onlyOnline === "true") {
-        pipeline.push({
-          $match: {
-            "user.lastActiveAt": {
-              $gte: onlineSince,
-            },
+    // Online filter
+    if (onlyOnline === true || onlyOnline === "true") {
+      pipeline.push({
+        $match: {
+          "user.lastActiveAt": {
+            $gte: onlineSince,
           },
-        });
-      }
+        },
+      });
+    }
 
-      // Verified filter
-      if (onlyVerified === true || onlyVerified === "true") {
-        pipeline.push({
-          $match: {
+    // Verified filter
+    if (onlyVerified === true || onlyVerified === "true") {
+      pipeline.push({
+        $match: {
+          $or: [
+            { "user.isPhoneVerified": true },
+            { "user.isEmailVerified": true },
+          ],
+        },
+      });
+    }
+
+    pipeline.push(
+      {
+        $project: {
+          _id: 1,
+          userId: 1,
+          images: 1,
+          fullName: 1,
+          dob: 1,
+          gender: 1,
+          height: 1,
+          location: 1,
+          profession: 1,
+          professionDetails: 1,
+          interests: 1,
+          lookingFor: 1,
+          whatImReallyInto: 1,
+          lifestyle: 1,
+          prompts: 1,
+          distance: 1,
+          isOnline: {
+            $gte: ["$user.lastActiveAt", onlineSince],
+          },
+          isVerified: {
             $or: [
-              { "user.isPhoneVerified": true },
-              { "user.isEmailVerified": true },
+              "$user.isPhoneVerified",
+              "$user.isEmailVerified",
             ],
           },
-        });
-      }
-
-      pipeline.push(
-        {
-          $project: {
-            _id: 1,
-            userId: 1,
-            images: 1,
-            fullName: 1,
-            dob: 1,
-            gender: 1,
-            height: 1,
-            location: 1,
-            profession: 1,
-            professionDetails: 1,
-            interests: 1,
-            lookingFor: 1,
-            whatImReallyInto: 1,
-            lifestyle: 1,
-            prompts: 1,
-            distance: 1,
-            isOnline: {
-              $gte: ["$user.lastActiveAt", onlineSince],
-            },
-            isVerified: {
-              $or: [
-                "$user.isPhoneVerified",
-                "$user.isEmailVerified",
-              ],
-            },
-          },
         },
-        {
-          $limit: PROFILE_LIMIT,
-        }
-      );
-
-      const result = await Profile.aggregate(pipeline);
-
-      profiles = result;
-
-      if (profiles.length >= PROFILE_LIMIT || actualDistance >= MAX_DISTANCE) {
-        break;
+      },
+      {
+        $skip: skip,
+      },
+      {
+        $limit: pageLimit,
       }
+    );
 
-      actualDistance = Math.min(actualDistance + 1, MAX_DISTANCE);
-    }
+    const profiles = await Profile.aggregate(pipeline);
+
+    // Attach signed URLs and format details for each profile
+    const formattedProfiles = await Promise.all(
+      profiles.map(async (profile) => {
+        const images = Array.isArray(profile.images) && profile.images.length > 0
+          ? await getPresignedUrls({ keys: profile.images })
+          : [];
+
+        const distanceVal = Number(profile.distance || 0);
+        const age = profile.dob ? calculateAge(profile.dob) : null;
+
+        return {
+          id: profile._id,
+          userId: profile.userId,
+          fullName: profile.fullName,
+          dob: profile.dob,
+          age,
+          distance: Number(distanceVal.toFixed(1)),
+          display_distance: formatDistance(distanceVal),
+          online: Boolean(profile.isOnline),
+          profileVerified: Boolean(profile.isVerified),
+          interests: profile.interests || [],
+          images,
+        };
+      })
+    );
 
     return sendRes(res, 200, true, "Profiles fetched successfully", {
-      profiles,
-      count: profiles.length,
-      distance: actualDistance,
+      profiles: formattedProfiles,
+      count: formattedProfiles.length,
+      page: pageNumber,
+      limit: pageLimit,
+      hasMore: formattedProfiles.length === pageLimit,
+      distance: searchDistance,
       maxDistance: MAX_DISTANCE,
     });
   } catch (error) {
@@ -431,11 +487,11 @@ export const handleNearbyProfiles = async (req, res) => {
       return sendRes(res, 401, false, "Unauthorized");
     }
 
-    const {cursor} = req.query;
+    const { cursor } = req.query;
 
     const [profile, preferences] = await Promise.all([
-      Profile.findOne({userId}).select("location").lean(),
-      Preferences.findOne({userId}).lean(),
+      Profile.findOne({ userId }).select("location _id").lean(),
+      Preferences.findOne({ userId }).lean(),
     ]);
 
     if (!profile?.location?.coordinates?.length) {
@@ -477,6 +533,38 @@ export const handleNearbyProfiles = async (req, res) => {
       return sendRes(res, 400, false, "Invalid discovery preferences");
     }
 
+    // Fetch all interactions involving the current profile's ID to filter out swiped/rejected profiles
+    const interactions = await Interaction.find({
+      $or: [
+        { fromUserId: profile._id },
+        { toUserId: profile._id },
+      ],
+    }).lean();
+
+    const excludedProfileIds = new Set();
+    excludedProfileIds.add(profile._id.toString());
+
+    interactions.forEach((item) => {
+      const isSender = item.fromUserId.toString() === profile._id.toString();
+      const isReceiver = item.toUserId.toString() === profile._id.toString();
+
+      if (isSender) {
+        // Current user already acted on this profile (liked, superliked, or rejected) -> Exclude
+        excludedProfileIds.add(item.toUserId.toString());
+      } else if (isReceiver) {
+        // Another profile acted on current user
+        if (item.type === "reject") {
+          // If they rejected the current user, exclude them
+          excludedProfileIds.add(item.fromUserId.toString());
+        }
+        // If type is 'like' or 'superlike', do NOT exclude so the user can see them and match!
+      }
+    });
+
+    const excludedIdsArray = Array.from(excludedProfileIds).map(
+      (id) => new mongoose.Types.ObjectId(id)
+    );
+
     let decodedCursor = null;
 
     if (cursor) {
@@ -512,8 +600,8 @@ export const handleNearbyProfiles = async (req, res) => {
           minDistance: 0,
           maxDistance: maxDistance * 1000,
           query: {
-            userId: {
-              $ne: new mongoose.Types.ObjectId(userId),
+            _id: {
+              $nin: excludedIdsArray,
             },
             status: "active",
           },
@@ -523,7 +611,7 @@ export const handleNearbyProfiles = async (req, res) => {
         $addFields: {
           age: {
             $cond: [
-              {$ne: ["$dob", null]},
+              { $ne: ["$dob", null] },
               {
                 $dateDiff: {
                   startDate: "$dob",
@@ -541,7 +629,7 @@ export const handleNearbyProfiles = async (req, res) => {
       },
       {
         $match: {
-          dob: {$ne: null},
+          dob: { $ne: null },
           age: {
             $gte: minAge,
             $lte: maxAge,
@@ -611,8 +699,8 @@ export const handleNearbyProfiles = async (req, res) => {
           images: 1,
           online: {
             $and: [
-              {$ne: ["$user.socketId", null]},
-              {$ne: ["$user.socketId", ""]},
+              { $ne: ["$user.socketId", null] },
+              { $ne: ["$user.socketId", ""] },
             ],
           },
           profileVerified: 1,
@@ -685,6 +773,401 @@ export const handleNearbyProfiles = async (req, res) => {
         stack: error.stack,
       },
       "Failed to fetch nearby profiles",
+    );
+
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
+export const handleGetMyLikes = async (req, res) => {
+  try {
+    const { id } = req.user || {};
+
+    if (!id) return sendRes(res, 401, false, "Authentication required");
+    if (!mongoose.Types.ObjectId.isValid(id)) return sendRes(res, 400, false, "Invalid user ID");
+
+    const {
+      cursor, // Base64-encoded string containing { createdAt, id }
+      limit = PROFILE_LIMIT,
+    } = req.query || req.body || {};
+
+    // Parse and validate limit parameter
+    const pageLimit = Math.max(1, Math.min(Number(limit) || PROFILE_LIMIT, 50));
+
+    // Get current user's profile ID
+    const currentProfile = await Profile.findOne({ userId: id })
+      .select("_id")
+      .lean();
+
+    if (!currentProfile) {
+      return sendRes(res, 404, false, "Profile not found");
+    }
+
+    // Base match query for incoming likes/superlikes
+    const interactionMatch = {
+      toUserId: currentProfile._id,
+      type: { $in: ["like", "superlike"] },
+    };
+
+    // Decode cursor if provided (for pagination continuation)
+    if (cursor) {
+      try {
+        const decodedCursor = JSON.parse(
+          Buffer.from(cursor, "base64").toString("utf8")
+        );
+        const lastCreatedAt = new Date(decodedCursor.createdAt);
+        const lastId = new mongoose.Types.ObjectId(decodedCursor.id);
+
+        // Apply keyset pagination conditions for descending order (newest first)
+        interactionMatch.$or = [
+          { createdAt: { $lt: lastCreatedAt } },
+          {
+            createdAt: lastCreatedAt,
+            _id: { $lt: lastId },
+          },
+        ];
+      } catch (err) {
+        return sendRes(res, 400, false, "Invalid pagination cursor");
+      }
+    }
+
+    // Aggregation pipeline with cursor support
+    const pipeline = [
+      {
+        $match: interactionMatch,
+      },
+      // Sort by latest interaction first (compound index recommended: { toUserId: 1, createdAt: -1, _id: -1 })
+      {
+        $sort: { createdAt: -1, _id: -1 },
+      },
+      // Fetch limit + 1 to check if there are more pages available
+      {
+        $limit: pageLimit + 1,
+      },
+      // Lookup the sender's profile details
+      {
+        $lookup: {
+          from: "profiles",
+          localField: "fromUserId",
+          foreignField: "_id",
+          as: "senderProfile",
+        },
+      },
+      {
+        $unwind: "$senderProfile",
+      },
+      {
+        $match: {
+          "senderProfile.status": "active",
+        },
+      },
+      // Lookup the sender's user document
+      {
+        $lookup: {
+          from: "users",
+          localField: "senderProfile.userId",
+          foreignField: "_id",
+          as: "senderUser",
+        },
+      },
+      {
+        $unwind: {
+          path: "$senderUser",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
+        $match: {
+          $or: [
+            { "senderUser.status": "active" },
+            { "senderUser": { $exists: false } }
+          ]
+        },
+      },
+      // Exclude profiles that the current user has already rejected back
+      {
+        $lookup: {
+          from: "interactions",
+          let: { senderProfileId: "$fromUserId" },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $eq: ["$fromUserId", currentProfile._id] },
+                    { $eq: ["$toUserId", "$$senderProfileId"] },
+                    { $eq: ["$type", "reject"] },
+                  ],
+                },
+              },
+            },
+            { $limit: 1 },
+          ],
+          as: "currentUserRejectCheck",
+        },
+      },
+      {
+        $match: {
+          currentUserRejectCheck: { $size: 0 },
+        },
+      },
+      {
+        $project: {
+          _id: 1,
+          interactionType: "$type",
+          createdAt: "$createdAt",
+          profile: "$senderProfile",
+          user: "$senderUser",
+        },
+      },
+    ];
+
+    const results = await Interaction.aggregate(pipeline);
+
+    // Check if there are more results and slice to the requested limit
+    const hasMore = results.length > pageLimit;
+    const paginatedResults = hasMore ? results.slice(0, pageLimit) : results;
+
+    const onlineSince = new Date(Date.now() - ONLINE_WINDOW);
+
+    // Format the profiles
+    const formattedProfiles = await Promise.all(
+      paginatedResults.map(async (item) => {
+        const profile = item.profile;
+        const user = item.user || {};
+
+        const images = Array.isArray(profile.images) && profile.images.length > 0
+          ? await getPresignedUrls({ keys: profile.images })
+          : [];
+
+        const age = profile.dob ? calculateAge(profile.dob) : null;
+        const isOnline = user.lastActiveAt ? new Date(user.lastActiveAt) >= onlineSince : false;
+        const isVerified = Boolean(user.isPhoneVerified || user.isEmailVerified);
+
+        return {
+          id: profile._id,
+          userId: profile.userId,
+          fullName: profile.fullName,
+          dob: profile.dob,
+          age,
+          online: Boolean(isOnline),
+          profileVerified: Boolean(isVerified),
+          interests: profile.interests || [],
+          images,
+          likedMeAt: item.createdAt,
+          interactionType: item.interactionType,
+        };
+      })
+    );
+
+    // Generate next cursor from the last item if more records exist
+    let nextCursor = null;
+    if (hasMore && paginatedResults.length > 0) {
+      const lastItem = paginatedResults[paginatedResults.length - 1];
+      const rawCursor = JSON.stringify({
+        createdAt: lastItem.createdAt,
+        id: lastItem._id,
+      });
+      nextCursor = Buffer.from(rawCursor).toString("base64");
+    }
+
+    return sendRes(res, 200, true, "Incoming likes fetched successfully", {
+      profiles: formattedProfiles,
+      count: formattedProfiles.length,
+      nextCursor,
+      hasMore,
+    });
+  } catch (error) {
+    logger.error(
+      {
+        error: error.message,
+        stack: error.stack,
+      },
+      "Failed to fetch incoming likes"
+    );
+
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
+export const handleGetDislikedProfiles = async (req, res) => {
+  try {
+    const { id } = req.user || {};
+
+    if (!id) return sendRes(res, 401, false, "Authentication required");
+    if (!mongoose.Types.ObjectId.isValid(id)) return sendRes(res, 400, false, "Invalid user ID");
+
+    const {
+      cursor, // Base64-encoded string containing { createdAt, id }
+      limit = PROFILE_LIMIT,
+    } = req.query || req.body || {};
+
+    // Parse and validate limit parameter
+    const pageLimit = Math.max(1, Math.min(Number(limit) || PROFILE_LIMIT, 50));
+
+    // Get current user's profile ID
+    const currentProfile = await Profile.findOne({ userId: id })
+      .select("_id")
+      .lean();
+
+    if (!currentProfile) {
+      return sendRes(res, 404, false, "Profile not found");
+    }
+
+    // Base match query for profiles the user has rejected
+    const interactionMatch = {
+      fromUserId: currentProfile._id,
+      type: "reject",
+    };
+
+    // Decode cursor if provided (for pagination continuation)
+    if (cursor) {
+      try {
+        const decodedCursor = JSON.parse(
+          Buffer.from(cursor, "base64").toString("utf8")
+        );
+        const lastCreatedAt = new Date(decodedCursor.createdAt);
+        const lastId = new mongoose.Types.ObjectId(decodedCursor.id);
+
+        // Apply keyset pagination conditions for descending order (newest rejections first)
+        interactionMatch.$or = [
+          { createdAt: { $lt: lastCreatedAt } },
+          {
+            createdAt: lastCreatedAt,
+            _id: { $lt: lastId },
+          },
+        ];
+      } catch (err) {
+        return sendRes(res, 400, false, "Invalid pagination cursor");
+      }
+    }
+
+    // Aggregation pipeline with cursor support
+    const pipeline = [
+      {
+        $match: interactionMatch,
+      },
+      // Sort by latest interaction first (recommended compound index: { fromUserId: 1, type: 1, createdAt: -1, _id: -1 })
+      {
+        $sort: { createdAt: -1, _id: -1 },
+      },
+      // Fetch limit + 1 to check if there are more pages available
+      {
+        $limit: pageLimit + 1,
+      },
+      // Lookup the target profile details (toUserId references the disliked profile)
+      {
+        $lookup: {
+          from: "profiles",
+          localField: "toUserId",
+          foreignField: "_id",
+          as: "targetProfile",
+        },
+      },
+      {
+        $unwind: "$targetProfile",
+      },
+      {
+        $match: {
+          "targetProfile.status": "active",
+        },
+      },
+      // Lookup the target user's document
+      {
+        $lookup: {
+          from: "users",
+          localField: "targetProfile.userId",
+          foreignField: "_id",
+          as: "targetUser",
+        },
+      },
+      {
+        $unwind: {
+          path: "$targetUser",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
+        $match: {
+          $or: [
+            { "targetUser.status": "active" },
+            { "targetUser": { $exists: false } }
+          ]
+        },
+      },
+      {
+        $project: {
+          _id: 1,
+          interactionType: "$type",
+          createdAt: "$createdAt",
+          profile: "$targetProfile",
+          user: "$targetUser",
+        },
+      },
+    ];
+
+    const results = await Interaction.aggregate(pipeline);
+
+    // Check if there are more results and slice to the requested limit
+    const hasMore = results.length > pageLimit;
+    const paginatedResults = hasMore ? results.slice(0, pageLimit) : results;
+
+    const onlineSince = new Date(Date.now() - ONLINE_WINDOW);
+
+    // Format the profiles
+    const formattedProfiles = await Promise.all(
+      paginatedResults.map(async (item) => {
+        const profile = item.profile;
+        const user = item.user || {};
+
+        const images = Array.isArray(profile.images) && profile.images.length > 0
+          ? await getPresignedUrls({ keys: profile.images })
+          : [];
+
+        const age = profile.dob ? calculateAge(profile.dob) : null;
+        const isOnline = user.lastActiveAt ? new Date(user.lastActiveAt) >= onlineSince : false;
+        const isVerified = Boolean(user.isPhoneVerified || user.isEmailVerified);
+
+        return {
+          id: profile._id,
+          userId: profile.userId,
+          fullName: profile.fullName,
+          dob: profile.dob,
+          age,
+          online: Boolean(isOnline),
+          profileVerified: Boolean(isVerified),
+          interests: profile.interests || [],
+          images,
+          dislikedAt: item.createdAt,
+          interactionType: item.interactionType, // "reject"
+        };
+      })
+    );
+
+    // Generate next cursor from the last item if more records exist
+    let nextCursor = null;
+    if (hasMore && paginatedResults.length > 0) {
+      const lastItem = paginatedResults[paginatedResults.length - 1];
+      const rawCursor = JSON.stringify({
+        createdAt: lastItem.createdAt,
+        id: lastItem._id,
+      });
+      nextCursor = Buffer.from(rawCursor).toString("base64");
+    }
+
+    return sendRes(res, 200, true, "Disliked profiles fetched successfully", {
+      profiles: formattedProfiles,
+      count: formattedProfiles.length,
+      nextCursor,
+      hasMore,
+    });
+  } catch (error) {
+    logger.error(
+      {
+        error: error.message,
+        stack: error.stack,
+      },
+      "Failed to fetch disliked profiles"
     );
 
     return sendRes(res, 500, false, "Internal server error");
