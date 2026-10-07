@@ -6,16 +6,32 @@ import { getPresignedUrl } from "../services/s3_Service.js";
 import { getTimeAgo } from "../utils/helper.js";
 
 /**
+ * Helper to get the Profile ID from req.user.id
+ */
+const getProfileIdFromUser = async (userId) => {
+    // Adjust '{ user: userId }' if your Profile schema references the user account 
+    // by a different field name, e.g., { userId: userId } or { account: userId }
+    const profile = await Profile.findOne({ userId }).select("_id").lean();
+    return profile ? profile._id : null;
+};
+
+/**
  * Get cursor-paginated notifications for the authenticated user
  * Route: GET /api/notifications?cursor=<timestamp_or_id>&limit=20
  */
 export const handleGetNotifications = async (req, res) => {
     try {
-        const profileId = req.user?.profileId || req.user?._id;
+        const userId = req.user?.id || req.user?._id;
+        if (!userId) return sendRes(res, 401, false, "Unauthorized");
+
+        // Fetch the Profile ID using the User ID
+        const profileId = await getProfileIdFromUser(userId);
+        if (!profileId) return sendRes(res, 404, false, "Profile not found for this user");
+
         const { cursor, limit = 20 } = req.query;
         const parsedLimit = parseInt(limit, 10) || 20;
 
-        // Build query filter
+        // Build query filter using the Profile ID
         const query = { recipient: profileId };
 
         // If a cursor is provided, fetch notifications older than the cursor item (based on createdAt)
@@ -54,7 +70,7 @@ export const handleGetNotifications = async (req, res) => {
 
                 return {
                     ...notif,
-                    timeAgo: getTimeAgo(notif.createdAt), // Add relative time string
+                    timeAgo: getTimeAgo(notif.createdAt),
                     sender: notif.sender ? {
                         _id: notif.sender._id,
                         fullName: notif.sender.fullName,
@@ -89,7 +105,11 @@ export const handleGetNotifications = async (req, res) => {
 export const handleMarkAsReadById = async (req, res) => {
     try {
         const { id } = req.params;
-        const profileId = req.user?.profileId || req.user?._id;
+        const userId = req.user?.id || req.user?._id;
+        if (!userId) return sendRes(res, 401, false, "Unauthorized");
+
+        const profileId = await getProfileIdFromUser(userId);
+        if (!profileId) return sendRes(res, 404, false, "Profile not found for this user");
 
         const notification = await Notification.findOneAndUpdate(
             { _id: id, recipient: profileId },
@@ -114,7 +134,11 @@ export const handleMarkAsReadById = async (req, res) => {
  */
 export const handleMarkAllAsRead = async (req, res) => {
     try {
-        const profileId = req.user?.profileId || req.user?._id;
+        const userId = req.user?.id || req.user?._id;
+        if (!userId) return sendRes(res, 401, false, "Unauthorized");
+
+        const profileId = await getProfileIdFromUser(userId);
+        if (!profileId) return sendRes(res, 404, false, "Profile not found for this user");
 
         await Notification.updateMany(
             { recipient: profileId, isRead: false },

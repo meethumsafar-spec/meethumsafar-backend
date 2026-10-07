@@ -24,7 +24,7 @@ export const getMatches = async (req, res) => {
             matchQuery._id = { $lt: cursor };
         }
 
-        const matches = await Match.find(matchQuery).sort({ _id: -1 }).limit(limit + 1).populate("userOneId").populate("userTwoId").lean();
+        const matches = await Match.find(matchQuery).sort({ _id: -1 }).limit(limit + 1).populate("userOneId", "_id userId fullName images profileVerified gender dob").populate("userTwoId", "_id userId fullName images profileVerified gender dob").lean();
         const hasMore = matches.length > limit;
         const results = hasMore ? matches.slice(0, limit) : matches;
 
@@ -36,8 +36,8 @@ export const getMatches = async (req, res) => {
 
             return {
                 ...match,
-                userOneId: { ...userOne, avatar: userOneAvatar },
-                userTwoId: { ...userTwo, avatar: userTwoAvatar },
+                userOneId: { ...userOne, images: null, avatar: userOneAvatar },
+                userTwoId: { ...userTwo, images: null, avatar: userTwoAvatar },
             };
         }));
 

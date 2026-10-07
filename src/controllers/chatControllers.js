@@ -3,6 +3,8 @@ import ChatThread from "../models/chatThread.js";
 import Profile from "../models/profileSchema.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
+import { getPresignedUrl } from "../services/s3_Service.js";
+import { sendChatNotification } from "../sockets/sendChatNotification.js";
 
 // Get authenticated user's profile
 const getMyProfile = async (userId) => {
@@ -12,6 +14,105 @@ const getMyProfile = async (userId) => {
 // Check whether profile belongs to chat thread
 const isThreadParticipant = (thread, profileId) => {
     return thread.participants.some((participant) => participant.toString() === profileId.toString());
+};
+
+export const handleGetChatThreads = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+
+        const profile = await getMyProfile(id);
+        if (!profile) return sendRes(res, 404, false, "Profile not found");
+
+        const limit = Math.min(parseInt(req.query.limit, 10) || 10, 50);
+        const { cursor } = req.query;
+
+        const query = { participants: profile._id };
+
+        if (cursor) {
+            query._id = { $lt: cursor };
+        }
+
+        const threads = await ChatThread.find(query)
+            .sort({ _id: -1 })
+            .limit(limit + 1)
+            .select("_id participants status updatedAt")
+            .lean();
+
+        const hasNextPage = threads.length > limit;
+
+        if (hasNextPage) {
+            threads.pop();
+        }
+
+        const nextCursor = hasNextPage
+            ? threads[threads.length - 1]?._id || null
+            : null;
+
+        const formattedThreads = await Promise.all(
+            threads.map(async (thread) => {
+                const opponent = thread.participants.find(
+                    (participantId) => participantId.toString() !== profile._id.toString()
+                );
+
+                if (!opponent) {
+                    return {
+                        _id: thread._id,
+                        status: thread.status,
+                        updatedAt: thread.updatedAt,
+                        user: null,
+                    };
+                }
+
+                const opponentProfile = await Profile.findById(opponent)
+                    .select("_id userId fullName images profileVerified")
+                    .lean();
+
+                if (!opponentProfile) {
+                    return {
+                        _id: thread._id,
+                        status: thread.status,
+                        updatedAt: thread.updatedAt,
+                        user: null,
+                    };
+                }
+
+                const avatar = opponentProfile.images?.[0]
+                    ? await getPresignedUrl({ key: opponentProfile.images[0] })
+                    : null;
+
+                return {
+                    _id: thread._id,
+                    status: thread.status,
+                    updatedAt: thread.updatedAt,
+                    user: {
+                        _id: opponentProfile._id,
+                        userId: opponentProfile.userId,
+                        fullName: opponentProfile.fullName,
+                        profileVerified: opponentProfile.profileVerified,
+                        avatar,
+                    },
+                };
+            })
+        );
+
+        return sendRes(
+            res,
+            200,
+            true,
+            "Chat threads fetched successfully",
+            {
+                threads: formattedThreads,
+                pagination: {
+                    hasNextPage,
+                    nextCursor,
+                },
+            }
+        );
+    } catch (error) {
+        logger.error(error);
+        return sendRes(res, 500, false, "Internal server error");
+    }
 };
 
 // Send message
@@ -62,6 +163,15 @@ export const handleSendMessage = async (req, res) => {
 
         const createdMessage = chat.messages[chat.messages.length - 1];
 
+        setImmediate(async () => {
+            await sendChatNotification({
+                req,
+                userId: thread.participants.find((participantId) => participantId.toString() !== profile._id.toString()),
+                chatThreadId: threadId,
+                message: createdMessage,
+            })
+        },0);
+
         return sendRes(res, 201, true, "Message sent successfully", {
             message: createdMessage,
         });
@@ -76,30 +186,81 @@ export const handleGetMessages = async (req, res) => {
     try {
         const { id } = req.user || {};
         const { threadId } = req.params;
+        const { cursor, limit = 30 } = req.query;
 
         if (!id) return sendRes(res, 401, false, "Authentication required");
         if (!threadId) return sendRes(res, 400, false, "Thread ID is required");
+
+        const parsedLimit = Math.min(Math.max(Number(limit) || 30, 1), 50);
 
         const profile = await getMyProfile(id);
 
         if (!profile) return sendRes(res, 404, false, "Profile not found");
 
-        const thread = await ChatThread.findById(threadId).select("_id participants status");
+        const thread = await ChatThread.findById(threadId)
+            .select("_id participants status");
 
         if (!thread) return sendRes(res, 404, false, "Chat thread not found");
-        if (!isThreadParticipant(thread, profile._id)) return sendRes(res, 403, false, "You are not a participant of this chat");
 
-        const chat = await Chat.findOne({ threadId }).lean();
+        if (!isThreadParticipant(thread, profile._id)) {
+            return sendRes(res, 403, false, "You are not a participant of this chat");
+        }
 
-        if (!chat) return sendRes(res, 200, true, "Messages fetched successfully", { messages: [] });
+        const chat = await Chat.findOne({ threadId })
+            .select("messages lastMessage lastMessageAt")
+            .lean();
+
+        if (!chat) {
+            return sendRes(res, 200, true, "Messages fetched successfully", {
+                messages: [],
+                nextCursor: null,
+                hasMore: false,
+                lastMessage: null,
+                lastMessageAt: null,
+            });
+        }
+
+        let messages = chat.messages || [];
+
+        if (cursor) {
+            const cursorDate = new Date(cursor);
+
+            if (Number.isNaN(cursorDate.getTime())) {
+                return sendRes(res, 400, false, "Invalid cursor");
+            }
+
+            messages = messages.filter(
+                (message) => new Date(message.createdAt) < cursorDate
+            );
+        }
+
+        const hasMore = messages.length > parsedLimit;
+
+        const selectedMessages = hasMore
+            ? messages.slice(-parsedLimit)
+            : messages;
+
+        const orderedMessages = [...selectedMessages].sort(
+            (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
+        );
+
+        const nextCursor = hasMore && orderedMessages.length
+            ? orderedMessages[0].createdAt
+            : null;
 
         return sendRes(res, 200, true, "Messages fetched successfully", {
-            messages: chat.messages,
+            messages: orderedMessages,
+            nextCursor,
+            hasMore,
             lastMessage: chat.lastMessage,
             lastMessageAt: chat.lastMessageAt,
         });
     } catch (error) {
-        logger.error({ error: error.message, stack: error.stack }, "Failed to get messages");
+        logger.error(
+            { error: error.message, stack: error.stack },
+            "Failed to get messages"
+        );
+
         return sendRes(res, 500, false, "Internal server error");
     }
 };
