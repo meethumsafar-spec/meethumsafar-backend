@@ -4,6 +4,8 @@ import Match from "../models/Match.js";
 import ChatThread from "../models/chatThread.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
+import { handleCreateNotification } from "./notificationController.js";
+import { NOTIFICATION_TYPES, sendNewMatch_Event, sendNotification } from "../sockets/sendNotification.js";
 
 // Create match and chat thread using Profile IDs
 const createMatchAndChatThread = async (profileId, targetProfileId) => {
@@ -59,10 +61,55 @@ export const handleLike = async (req, res) => {
         });
 
         if (!reverseInteraction) {
+            // Send notification
+            setImmediate(async () => {
+                const notification = await handleCreateNotification({
+                    type: NOTIFICATION_TYPES.LIKE,
+                    sender: profile._id,
+                    recipient: profileIdParam,
+                });
+        
+                await sendNotification({
+                    req,
+                    type: NOTIFICATION_TYPES.LIKE,
+                    title: notification.title,
+                    body: notification.body,
+                    userId: profileIdParam,
+                    referenceId: notification.referenceId,
+                });
+    
+            },0);
             return sendRes(res, 200, true, "Like sent successfully", { interaction, matched: false });
         }
 
         const { match, chatThread } = await createMatchAndChatThread(profile._id, profileIdParam);
+
+        // Send notification
+        setImmediate(async () => {
+            const notification = await handleCreateNotification({
+                type: NOTIFICATION_TYPES.MATCH,
+                sender: profile._id,
+                recipient: profileIdParam,
+                referenceId: match._id,
+            });
+    
+            await sendNotification({
+                req,
+                type: NOTIFICATION_TYPES.MATCH,
+                title: notification.title,
+                body: notification.body,
+                userId: profileIdParam,
+                referenceId: notification.referenceId,
+            });
+            
+            await sendNewMatch_Event({
+                req,
+                userId: profileIdParam,
+                matchId: match._id.toString(),
+                chatThreadId: chatThread._id.toString(),
+            });
+
+        },0);
 
         logger.info(
             { 
@@ -140,11 +187,57 @@ export const handleSuperlike = async (req, res) => {
             type: { $in: ["like", "superlike"] } 
         });
 
+        
         if (!reverseInteraction) {
+            // Send notification
+            setImmediate(async () => {
+                const notification = await handleCreateNotification({
+                    type: NOTIFICATION_TYPES.SUPER_LIKE,
+                    sender: profile._id,
+                    recipient: profileIdParam,
+                });
+        
+                await sendNotification({
+                    req,
+                    type: NOTIFICATION_TYPES.SUPER_LIKE,
+                    title: notification.title,
+                    body: notification.body,
+                    userId: profileIdParam,
+                    referenceId: notification.referenceId,
+                });
+
+            },0);
             return sendRes(res, 200, true, "Superlike sent successfully", { interaction, matched: false });
         }
 
         const { match, chatThread } = await createMatchAndChatThread(profile._id, profileIdParam);
+
+        // Send notification
+        setImmediate(async () => {
+            const notification = await handleCreateNotification({
+                type: NOTIFICATION_TYPES.MATCH,
+                sender: profile._id,
+                recipient: profileIdParam,
+                referenceId: match._id,
+            });
+    
+            await sendNotification({
+                req,
+                type: NOTIFICATION_TYPES.MATCH,
+                title: notification.title,
+                body: notification.body,
+                userId: profileIdParam,
+                referenceId: notification.referenceId,
+            });
+
+            await sendNewMatch_Event({
+                req,
+                userId: profileIdParam,
+                matchId: match._id.toString(),
+                chatThreadId: chatThread._id.toString(),
+            });
+
+        },0);
 
         logger.info(
             { 

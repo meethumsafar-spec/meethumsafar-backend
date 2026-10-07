@@ -1,5 +1,12 @@
 import mongoose from "mongoose";
 
+export const NotificationTypes = {
+  LIKE: "LIKE",
+  SUPER_LIKE: "SUPER_LIKE",
+  MATCH: "MATCH",
+  MESSAGE: "MESSAGE",
+}
+
 const NotificationSchema = new mongoose.Schema(
   {
     // The user receiving the notification
@@ -18,7 +25,7 @@ const NotificationSchema = new mongoose.Schema(
     // Category of notification
     type: {
       type: String,
-      enum: ["LIKE", "SUPER_LIKE", "MATCH", "MESSAGE"],
+      enum: Object.values(NotificationTypes),
       required: true,
     },
     // Optional descriptive message or preview text (e.g., "Sent you a message")

@@ -316,7 +316,7 @@ export const handleUpdatePassword = async (req, res) => {
 
         const isValidPass = isValidPassword(newPassword);
 
-        if (!isValidPass) return sendRes(res, 400, false, "Invalid password");
+        if (!isValidPass) return sendRes(res, 400, false, "Strong password required");
 
         const user = await User.findById(id).select("-password -otp -refreshToken");
         if (!user) return sendRes(res, 404, false, "User not found");

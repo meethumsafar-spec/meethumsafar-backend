@@ -57,8 +57,8 @@ const startServer = async () => {
         };
 
         // Emit to the connected socket after the delay
-        io.to(socket.id).emit("notification", notificationPayload);
-        console.log(`Test notification sent to ${socket.id}`);
+        io.to(socket.user.id).emit("notification", notificationPayload);
+        console.log(`Test notification sent to ${socket.user.id}`);
     }, 3000); // 3000 milliseconds = 3 seconds
 
     socket.on("disconnect", async () => {

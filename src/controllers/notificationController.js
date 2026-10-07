@@ -1,5 +1,5 @@
 import Profile from "../models/profileSchema.js";
-import Notification from "../models/Notification.js";
+import Notification, { NotificationTypes } from "../models/Notification.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
 import { getPresignedUrl } from "../services/s3_Service.js";
@@ -125,5 +125,71 @@ export const handleMarkAllAsRead = async (req, res) => {
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+// Default titles and bodies based on notification types
+const DEFAULT_NOTIFICATION_DETAILS = {
+    [NotificationTypes.LIKE]: {
+        title: "New Like!",
+        body: "Someone liked your profile.",
+    },
+    [NotificationTypes.SUPER_LIKE]: {
+        title: "Someone Super Liked You ⭐",
+        body: "Someone sent you a Super Like.",
+    },
+    [NotificationTypes.MATCH]: {
+        title: "It's a Match! 🎉",
+        body: "You have a new match.",
+    },
+    [NotificationTypes.MESSAGE]: {
+        title: "New Message",
+        body: "You received a new message.",
+    },
+};
+
+export const handleCreateNotification = async ({
+    type,
+    sender,
+    recipient,
+    referenceId = null,
+    title,
+    body,
+    req = null,
+}) => {
+    try {
+        if (!type || !sender || !recipient) {
+            logger.warn("handleCreateNotification: Missing required fields (type, sender, recipient)");
+            return null;
+        }
+
+        // Verify sender exists
+        const senderProfile = await Profile.findById(sender).select("_id");
+        if (!senderProfile) {
+            logger.warn(`handleCreateNotification: Sender profile not found for ID ${sender}`);
+            return null;
+        }
+
+        // Fallback to default title/body if not provided
+        const defaults = DEFAULT_NOTIFICATION_DETAILS[type] || {
+            title: "New Notification",
+            body: "You have a new notification.",
+        };
+
+        const notification = new Notification({
+            type,
+            sender,
+            recipient,
+            referenceId,
+            title: title || defaults.title,
+            body: body || defaults.body,
+        });
+
+        await notification.save();
+
+        return notification;
+    } catch (error) {
+        logger.error(`handleCreateNotification error: ${error?.message}`);
+        return null;
     }
 };

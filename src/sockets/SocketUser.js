@@ -1,5 +1,5 @@
 import User from "../models/User.js";
-// import Profile from "../models/profileSchema.js";
+import Profile from "../models/profileSchema.js";
 import logger from "../utils/logger.js";
 
 export const SocketUserJoin = async (socket) => {
@@ -19,10 +19,15 @@ export const SocketUserJoin = async (socket) => {
             { new: true }
         ).select("-password -otp -refreshToken");
 
-        if (!user) {
+        const profile = await Profile.findOne({ userId: userId }).select("_id");
+
+        if (!user || !profile) {
             logger.error("SocketUserJoin: User not found in database");
             return;
         }
+
+        socket.join(profile._id.toString());
+        socket.join(userId.toString());
 
         logger.info(`SocketUserJoin: User ${userId} linked with socket ${socketId}`);
 
