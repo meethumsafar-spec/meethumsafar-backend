@@ -14,6 +14,7 @@ import interactionRoutes from "./routes/interactionRoutes.js";
 import chatRoutes from "./routes/chatRoutes.js";
 import appRoutes from "./routes/appRoutes.js";
 import helpRoutes from "./routes/helpRoutes.js";
+import notificationRoutes from "./routes/notificationRoutes.js";
 
 const app = express();
 
@@ -131,6 +132,7 @@ app.use(`${basePath}/interactions`, interactionRoutes);
 app.use(`${basePath}/chat`, chatRoutes);
 app.use(`${basePath}/app`, appRoutes);
 app.use(`${basePath}/help`, helpRoutes);
+app.use(`${basePath}/notifications`, notificationRoutes);
 
 
 /*

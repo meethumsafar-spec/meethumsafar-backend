@@ -34,3 +34,34 @@ export const calculateAge = (dob) => {
 
   return age;
 };
+
+export const getTimeAgo = (date) => {
+    const seconds = Math.floor((new Date() - new Date(date)) / 1000);
+
+    let interval = seconds / 31536000;
+    if (interval > 1) {
+        const years = Math.floor(interval);
+        return `${years}y ago`;
+    }
+    interval = seconds / 2592000;
+    if (interval > 1) {
+        const months = Math.floor(interval);
+        return `${months}mo ago`;
+    }
+    interval = seconds / 86400;
+    if (interval > 1) {
+        const days = Math.floor(interval);
+        return `${days}d ago`;
+    }
+    interval = seconds / 3600;
+    if (interval > 1) {
+        const hours = Math.floor(interval);
+        return `${hours}h ago`;
+    }
+    interval = seconds / 60;
+    if (interval > 1) {
+        const minutes = Math.floor(interval);
+        return `${minutes}m ago`;
+    }
+    return "just now";
+};

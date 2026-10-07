@@ -7,6 +7,7 @@ import logger from "../utils/logger.js";
 import { getPresignedUrls, uploadMultipleFiles, deleteMultipleFiles } from "../services/s3_Service.js";
 import { hashPassword, isValidPassword } from "../services/password.js";
 import useLocationService from "../services/location.js";
+import { generateToken } from "../utils/jwt.js";
 
 // ============================================
 // Get Profile
@@ -28,8 +29,9 @@ export const getProfile = async (req, res) => {
         const updatedProfile = { ...userProfile, images: signImages };
         let newLocation = {};
         if (location.status) newLocation = location.data;
+        const socket_token = generateToken({ id: user._id, role: "user", purpose: "socket" });
 
-        return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation, preferences: profilePreferences });
+        return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation, preferences: profilePreferences, socket_token });
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");

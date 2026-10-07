@@ -1174,6 +1174,217 @@ export const handleGetDislikedProfiles = async (req, res) => {
   }
 };
 
+export const handleGetSuperLikes = async (req, res) => {
+  try {
+    const { id } = req.user || {};
+
+    if (!id) return sendRes(res, 401, false, "Authentication required");
+    if (!mongoose.Types.ObjectId.isValid(id)) return sendRes(res, 400, false, "Invalid user ID");
+
+    const {
+      cursor, // Base64-encoded string containing { createdAt, id }
+      limit = PROFILE_LIMIT,
+    } = req.query || req.body || {};
+
+    // Parse and validate limit parameter
+    const pageLimit = Math.max(1, Math.min(Number(limit) || PROFILE_LIMIT, 50));
+
+    // Get current user's profile ID
+    const currentProfile = await Profile.findOne({ userId: id })
+      .select("_id")
+      .lean();
+
+    if (!currentProfile) {
+      return sendRes(res, 404, false, "Profile not found");
+    }
+
+    // Base match query specifically for incoming superlikes
+    const interactionMatch = {
+      toUserId: currentProfile._id,
+      type: "superlike",
+    };
+
+    // Decode cursor if provided (for pagination continuation)
+    if (cursor) {
+      try {
+        const decodedCursor = JSON.parse(
+          Buffer.from(cursor, "base64").toString("utf8")
+        );
+        const lastCreatedAt = new Date(decodedCursor.createdAt);
+        const lastId = new mongoose.Types.ObjectId(decodedCursor.id);
+
+        // Apply keyset pagination conditions for descending order (newest first)
+        interactionMatch.$or = [
+          { createdAt: { $lt: lastCreatedAt } },
+          {
+            createdAt: lastCreatedAt,
+            _id: { $lt: lastId },
+          },
+        ];
+      } catch (err) {
+        return sendRes(res, 400, false, "Invalid pagination cursor");
+      }
+    }
+
+    // Aggregation pipeline with cursor support
+    const pipeline = [
+      {
+        $match: interactionMatch,
+      },
+      // Sort by latest interaction first (recommended compound index: { toUserId: 1, type: 1, createdAt: -1, _id: -1 })
+      {
+        $sort: { createdAt: -1, _id: -1 },
+      },
+      // Fetch limit + 1 to check if there are more pages available
+      {
+        $limit: pageLimit + 1,
+      },
+      // Lookup the sender's profile details
+      {
+        $lookup: {
+          from: "profiles",
+          localField: "fromUserId",
+          foreignField: "_id",
+          as: "senderProfile",
+        },
+      },
+      {
+        $unwind: "$senderProfile",
+      },
+      {
+        $match: {
+          "senderProfile.status": "active",
+        },
+      },
+      // Lookup the sender's user document
+      {
+        $lookup: {
+          from: "users",
+          localField: "senderProfile.userId",
+          foreignField: "_id",
+          as: "senderUser",
+        },
+      },
+      {
+        $unwind: {
+          path: "$senderUser",
+          preserveNullAndEmptyArrays: true,
+        },
+      },
+      {
+        $match: {
+          $or: [
+            { "senderUser.status": "active" },
+            { "senderUser": { $exists: false } }
+          ]
+        },
+      },
+      // Exclude profiles that the current user has already rejected back
+      {
+        $lookup: {
+          from: "interactions",
+          let: { senderProfileId: "$fromUserId" },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $and: [
+                    { $eq: ["$fromUserId", currentProfile._id] },
+                    { $eq: ["$toUserId", "$$senderProfileId"] },
+                    { $eq: ["$type", "reject"] },
+                  ],
+                },
+              },
+            },
+            { $limit: 1 },
+          ],
+          as: "currentUserRejectCheck",
+        },
+      },
+      {
+        $match: {
+          currentUserRejectCheck: { $size: 0 },
+        },
+      },
+      {
+        $project: {
+          _id: 1,
+          interactionType: "$type",
+          createdAt: "$createdAt",
+          profile: "$senderProfile",
+          user: "$senderUser",
+        },
+      },
+    ];
+
+    const results = await Interaction.aggregate(pipeline);
+
+    // Check if there are more results and slice to the requested limit
+    const hasMore = results.length > pageLimit;
+    const paginatedResults = hasMore ? results.slice(0, pageLimit) : results;
+
+    const onlineSince = new Date(Date.now() - ONLINE_WINDOW);
+
+    // Format the profiles
+    const formattedProfiles = await Promise.all(
+      paginatedResults.map(async (item) => {
+        const profile = item.profile;
+        const user = item.user || {};
+
+        const images = Array.isArray(profile.images) && profile.images.length > 0
+          ? await getPresignedUrls({ keys: profile.images })
+          : [];
+
+        const age = profile.dob ? calculateAge(profile.dob) : null;
+        const isOnline = user.lastActiveAt ? new Date(user.lastActiveAt) >= onlineSince : false;
+        const isVerified = Boolean(user.isPhoneVerified || user.isEmailVerified);
+
+        return {
+          id: profile._id,
+          userId: profile.userId,
+          fullName: profile.fullName,
+          dob: profile.dob,
+          age,
+          online: Boolean(isOnline),
+          profileVerified: Boolean(isVerified),
+          interests: profile.interests || [],
+          images,
+          superLikedAt: item.createdAt,
+          interactionType: item.interactionType, // "superlike"
+        };
+      })
+    );
+
+    // Generate next cursor from the last item if more records exist
+    let nextCursor = null;
+    if (hasMore && paginatedResults.length > 0) {
+      const lastItem = paginatedResults[paginatedResults.length - 1];
+      const rawCursor = JSON.stringify({
+        createdAt: lastItem.createdAt,
+        id: lastItem._id,
+      });
+      nextCursor = Buffer.from(rawCursor).toString("base64");
+    }
+
+    return sendRes(res, 200, true, "Super liked profiles fetched successfully", {
+      profiles: formattedProfiles,
+      count: formattedProfiles.length,
+      nextCursor,
+      hasMore,
+    });
+  } catch (error) {
+    logger.error(
+      {
+        error: error.message,
+        stack: error.stack,
+      },
+      "Failed to fetch super liked profiles"
+    );
+
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
 export const getLocationByGeo = async (req, res) => {
   try {
     const { longitude, latitude } = req.query || {};
