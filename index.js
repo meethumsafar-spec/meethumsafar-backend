@@ -36,31 +36,6 @@ const startServer = async () => {
 
     await SocketUserJoin(socket);
 
-    // Wait 3 seconds before sending the test notification
-    setTimeout(() => {
-        const notificationPayload = {
-            _id: "64a2f1b3c9e77b001ef84a11",
-            recipient: "64a2f0a1c9e77b001ef84a09",
-            sender: {
-                _id: "64a2f0a1c9e77b001ef84a09",
-                fullName: "Sophia Martinez",
-                profileVerified: true,
-                avatar: "https://images.unsplash.com/photo-1494790108377-be9c29b29330?w=400&auto=format&fit=crop&q=80"
-            },
-            type: "LIKE",
-            title: "New Like!",
-            body: "Sophia Martinez liked your profile.",
-            isRead: false,
-            referenceId: null,
-            createdAt: new Date().toISOString(),
-            timeAgo: "just now"
-        };
-
-        // Emit to the connected socket after the delay
-        io.to(socket.user.id).emit("notification", notificationPayload);
-        console.log(`Test notification sent to ${socket.user.id}`);
-    }, 3000); // 3000 milliseconds = 3 seconds
-
     socket.on("disconnect", async () => {
         console.log(`Socket disconnected: ${socket.id}`);
         SocketUserLeave(socket);

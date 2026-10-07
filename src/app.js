@@ -15,6 +15,7 @@ import chatRoutes from "./routes/chatRoutes.js";
 import appRoutes from "./routes/appRoutes.js";
 import helpRoutes from "./routes/helpRoutes.js";
 import notificationRoutes from "./routes/notificationRoutes.js";
+import matchRoutes from "./routes/matchRoutes.js";
 
 const app = express();
 
@@ -129,6 +130,7 @@ const basePath = "/api/v1";
 app.use(`${basePath}/auth`, userRoutes);
 app.use(`${basePath}/user/profile`, userProfileRoutes);
 app.use(`${basePath}/interactions`, interactionRoutes);
+app.use(`${basePath}/matches`, matchRoutes);
 app.use(`${basePath}/chat`, chatRoutes);
 app.use(`${basePath}/app`, appRoutes);
 app.use(`${basePath}/help`, helpRoutes);

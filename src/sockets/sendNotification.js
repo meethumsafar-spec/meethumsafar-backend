@@ -2,6 +2,7 @@ import { getIOFromReq } from "../utils/getIoFromReq.js";
 import logger from "../utils/logger.js";
 import Profile from "../models/profileSchema.js";
 import { getPresignedUrl } from "../services/s3_Service.js";
+import { calculateAge } from "../utils/helper.js";
 
 const NOTIFICATION_TYPES = {
     LIKE: "LIKE",
@@ -239,7 +240,7 @@ export const sendSystemNotification = async ({
 
 export const sendNewMatch_Event = async ({ req = null, userId = null, matchId = null, chatThreadId = null }) => {
     try {
-        if (!req) {
+        if (!req || !req?.user?.id) {
             logger.warn("sendNotification: Request object is required");
             return false;
         }
@@ -247,7 +248,8 @@ export const sendNewMatch_Event = async ({ req = null, userId = null, matchId = 
             logger.warn("sendNotification: User ID and Match ID and Chat Thread ID are required");
             return false;
         }
-        const profile = await Profile.findById(userId);
+
+        const profile = await Profile.findOne({ userId: req?.user?.id });
         if (!profile) {
             logger.warn("sendNotification: Profile not found");
             return false;
@@ -260,9 +262,9 @@ export const sendNewMatch_Event = async ({ req = null, userId = null, matchId = 
             logger.warn("sendNotification: Socket.IO instance not found");
             return false;
         }
-        io.to(userId.toString()).emit("newMatch", {
+        io.to(userId).emit("newMatch", {
             id: profile._id.toString(),
-            name: profile.name,
+            fullName: profile?.fullName || "",
             avatar,
             age: calculateAge(profile.dob),
             profileVerified: profile.profileVerified,

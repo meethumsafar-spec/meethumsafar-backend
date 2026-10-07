@@ -28,6 +28,17 @@ const chatThreadSchema = new mongoose.Schema(
             default: null,
         },
 
+        blockedBy: {
+            type: mongoose.Schema.Types.ObjectId,
+            ref: "Profile",
+            default: null,
+        },
+
+        blockedAt: {
+            type: Date,
+            default: null,
+        },
+
         status: {
             type: String,
             enum: ["active", "blocked", "closed"],
