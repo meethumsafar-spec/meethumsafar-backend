@@ -3,11 +3,45 @@ import sendRes from "../utils/sendRes.js";
 import User from "../models/User.js";
 import UserProfile from "../models/profileSchema.js";
 import Preferences from "../models/Preferences.js";
+import Match from "../models/Match.js";
+import Notification from "../models/Notification.js";
+import Interaction from "../models/Interaction.js";
 import logger from "../utils/logger.js";
 import { getPresignedUrls, uploadMultipleFiles, deleteMultipleFiles } from "../services/s3_Service.js";
 import { hashPassword, isValidPassword } from "../services/password.js";
 import useLocationService from "../services/location.js";
 import { generateToken } from "../utils/jwt.js";
+
+const handleGetCount = async (profileId = null) => {
+    const empty = { matchCount: 0, superLikeCount: 0, likeCount: 0, notificationCount: 0 };
+    if (!profileId) return empty;
+
+    try {
+        const [matchCount, superLikeCount, likeCount, notificationCount] = await Promise.all([
+            // active matches where I'm either side
+            Match.countDocuments({
+                $or: [{ userOneId: profileId }, { userTwoId: profileId }],
+                status: "active",
+            }),
+            // superlikes I received and haven't seen
+            Interaction.countDocuments({
+                toUserId: profileId,
+                type: "superlike",
+            }),
+            // likes I received and haven't seen
+            Interaction.countDocuments({
+                toUserId: profileId,
+                type: "like",
+            }),
+            Notification.countDocuments({ recipient: profileId, isRead: false }),
+        ]);
+
+        return { matchCount, superLikeCount, likeCount, notificationCount };
+    } catch (error) {
+        logger.error(`handleGetCount: ${error?.message}`);
+        return empty;
+    }
+};
 
 // ============================================
 // Get Profile
@@ -30,8 +64,8 @@ export const getProfile = async (req, res) => {
         let newLocation = {};
         if (location.status) newLocation = location.data;
         const socket_token = generateToken({ id: user._id, role: "user", purpose: "socket" });
-
-        return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation, preferences: profilePreferences, socket_token });
+        const count = await handleGetCount(userProfile?._id);
+        return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation, preferences: profilePreferences, count, socket_token });
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");

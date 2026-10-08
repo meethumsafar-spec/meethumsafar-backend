@@ -16,6 +16,25 @@ const isThreadParticipant = (thread, profileId) => {
     return thread.participants.some((participant) => participant.toString() === profileId.toString());
 };
 
+const getChatByThreadId = async (threadId, needMessagesCount = false) => {
+    const select = needMessagesCount
+        ? "_id messages"
+        : "_id lastMessage lastMessageAt status";
+
+    const chat = await Chat.findOne({ threadId })
+        .sort({ createdAt: -1 }) // always the newest chat document
+        .select(select)
+        .lean();
+
+    if (!chat) return null;
+
+    if (needMessagesCount) {
+        return { _id: chat._id, messagesCount: chat.messages.length };
+    }
+
+    return chat;
+};
+
 export const handleGetChatThreads = async (req, res) => {
     try {
         const { id } = req.user || {};
@@ -80,7 +99,9 @@ export const handleGetChatThreads = async (req, res) => {
                 const avatar = opponentProfile.images?.[0]
                     ? await getPresignedUrl({ key: opponentProfile.images[0] })
                     : null;
-
+                const threadId = thread._id?.toString();
+                const latestChat = await getChatByThreadId(threadId);
+                console.log(`Latest chat for thread ${threadId}:`, latestChat);
                 return {
                     _id: thread._id,
                     status: thread.status,
@@ -92,6 +113,8 @@ export const handleGetChatThreads = async (req, res) => {
                         profileVerified: opponentProfile.profileVerified,
                         avatar,
                     },
+                    lastMessage: latestChat?.lastMessage || null,
+                    lastMessageAt: latestChat?.lastMessageAt || null,
                 };
             })
         );
