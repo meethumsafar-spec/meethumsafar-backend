@@ -5,7 +5,7 @@ import app from "./src/app.js";
 import connectDB from "./src/config/db.js";
 import env from "./src/config/env.js";
 import SocketAuth from "./src/sockets/Auth.js";
-import { SocketUserJoin, SocketUserLeave } from "./src/sockets/SocketUser.js";
+import { SocketPresenceSync, SocketUserJoin, SocketUserLeave } from "./src/sockets/SocketUser.js";
 
 const startServer = async () => {
   try {
@@ -32,15 +32,17 @@ const startServer = async () => {
 
     // Socket connection
     io.on("connection", async (socket) => {
-    console.log(`Socket connected: ${socket.id}`);
+      console.log(`Socket connected: ${socket.id}`);
 
-    await SocketUserJoin(socket);
+      await SocketUserJoin(socket);
 
-    socket.on("disconnect", async () => {
+      socket.on("syncPresence", () => SocketPresenceSync(socket));
+
+      socket.on("disconnect", async () => {
         console.log(`Socket disconnected: ${socket.id}`);
-        SocketUserLeave(socket);
+        await SocketUserLeave(socket);
+      });
     });
-});
 
     // Start server
     server.listen(env.PORT, () => {

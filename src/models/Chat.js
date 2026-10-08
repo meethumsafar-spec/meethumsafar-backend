@@ -84,6 +84,16 @@ const messageSchema = new mongoose.Schema(
             default: null,
         },
 
+        isEdited: {
+            type: Boolean,
+            default: false,
+        },
+
+        isDeleted: {
+            type: Boolean,
+            default: false,
+        },
+
         isRead: {
             type: Boolean,
             default: false,

@@ -4,7 +4,7 @@ import Profile from "../models/profileSchema.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
 import { getPresignedUrl, getPresignedUrls, uploadMultipleFiles } from "../services/s3_Service.js";
-import { sendChatNotification } from "../sockets/sendChatNotification.js";
+import { sendChatNotification, sendEditMessageEvent } from "../sockets/sendChatNotification.js";
 
 // Get authenticated user's profile
 const getMyProfile = async (userId) => {
@@ -163,12 +163,14 @@ export const handleSendMessage = async (req, res) => {
 
         const createdMessage = chat.messages[chat.messages.length - 1];
 
+        const signUrl = createdMessage.mediaUrl ? await getPresignedUrl({ key: createdMessage.mediaUrl }) : null;
+
         setImmediate(async () => {
             await sendChatNotification({
                 req,
                 userId: thread.participants.find((participantId) => participantId.toString() !== profile._id.toString()),
                 chatThreadId: threadId,
-                message: createdMessage,
+                message: {...createdMessage?.toObject(), mediaUrl: signUrl},
             })
         },0);
 
@@ -177,6 +179,137 @@ export const handleSendMessage = async (req, res) => {
         });
     } catch (error) {
         logger.error({ error: error.message, stack: error.stack }, "Failed to send message");
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+export const handleEditMessage = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        const { messageId, threadId } = req.params || {};
+        const { message } = req.body || {};
+
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+        if (!threadId) return sendRes(res, 400, false, "Thread ID is required");
+        if (!messageId) return sendRes(res, 400, false, "Message ID is required");
+        if (!message) return sendRes(res, 400, false, "Message is required");
+
+        const profile = await getMyProfile(id);
+
+        if (!profile) return sendRes(res, 404, false, "Profile not found");
+
+        const thread = await ChatThread.findById(threadId).select("_id participants status");
+
+        if (!thread) return sendRes(res, 404, false, "Chat thread not found");
+        if (!isThreadParticipant(thread, profile._id)) return sendRes(res, 403, false, "You are not a participant of this chat");
+        if (thread.status !== "active") return sendRes(res, 400, false, "This chat is not active");
+
+        const chat = await Chat.findOne({ threadId });
+
+        if (!chat) return sendRes(res, 404, false, "Chat not found");
+
+        const messageIndex = chat.messages.findIndex((msg) => msg._id.toString() === messageId);
+
+        if (messageIndex === -1) return sendRes(res, 404, false, "Message not found");
+
+        const targetMessage = chat.messages[messageIndex];
+
+        // Ensure only the sender can edit
+        if (targetMessage.senderProfileId.toString() !== profile._id.toString()) {
+            return sendRes(res, 403, false, "You are not the sender of this message");
+        }
+
+        // Prevent editing deleted messages
+        if (targetMessage.isDeleted) {
+            return sendRes(res, 400, false, "Cannot edit a deleted message");
+        }
+
+        targetMessage.message = message;
+        targetMessage.isEdited = true;
+        
+        await chat.save();
+
+        setImmediate(async () => {
+           await sendEditMessageEvent({
+               req,
+               userId: thread.participants.find((participantId) => participantId.toString() !== profile._id.toString()),
+               chatThreadId: threadId,
+               message: {...targetMessage?.toObject()},
+           }); 
+        },0)
+
+        return sendRes(res, 200, true, "Message edited successfully");
+
+    } catch (error) {
+        logger.error({ error: error.message, stack: error.stack }, "Failed to edit message");
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+export const handleDeleteMessage = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        const { threadId, messageId } = req.params || {};
+
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+        if (!threadId) return sendRes(res, 400, false, "Thread ID is required");
+        if (!messageId) return sendRes(res, 400, false, "Message ID is required");
+
+        const profile = await getMyProfile(id);
+
+        if (!profile) return sendRes(res, 404, false, "Profile not found");
+
+        const thread = await ChatThread.findById(threadId).select("_id participants status");
+
+        if (!thread) return sendRes(res, 404, false, "Chat thread not found");
+        if (!isThreadParticipant(thread, profile._id)) {
+            return sendRes(res, 403, false, "You are not a participant of this chat");
+        }
+        if (thread.status !== "active") {
+            return sendRes(res, 400, false, "This chat is not active");
+        }
+
+        const chat = await Chat.findOne({ threadId });
+
+        if (!chat) return sendRes(res, 404, false, "Chat not found");
+
+        const messageIndex = chat.messages.findIndex((msg) => msg._id.toString() === messageId);
+
+        if (messageIndex === -1) return sendRes(res, 404, false, "Message not found");
+
+        const targetMessage = chat.messages[messageIndex];
+
+        // Ensure only the sender can delete the message
+        if (targetMessage.senderProfileId.toString() !== profile._id.toString()) {
+            return sendRes(res, 403, false, "You are not the sender of this message");
+        }
+
+        // Check if already deleted
+        if (targetMessage.isDeleted) {
+            return sendRes(res, 400, false, "Message is already deleted");
+        }
+
+        // Soft delete the message and clear sensitive fields
+        targetMessage.isDeleted = true;
+        targetMessage.message = "This message was deleted";
+        targetMessage.mediaUrl = null;
+        // targetMessage.type = "text";
+
+        await chat.save();
+
+        setImmediate(async () => {
+           await sendEditMessageEvent({
+               req,
+               userId: thread.participants.find((participantId) => participantId.toString() !== profile._id.toString()),
+               chatThreadId: threadId,
+               message: {...targetMessage?.toObject()},
+           }); 
+        },0)
+
+        return sendRes(res, 200, true, "Message deleted successfully");
+
+    } catch (error) {
+        logger.error({ error: error.message, stack: error.stack }, "Failed to delete message");
         return sendRes(res, 500, false, "Internal server error");
     }
 };
@@ -244,12 +377,36 @@ export const handleGetMessages = async (req, res) => {
             (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
         );
 
-        const nextCursor = hasMore && orderedMessages.length
-            ? orderedMessages[0].createdAt
+        // Process messages (handle deleted messages & sign active media URLs)
+        const processedMessages = await Promise.all(
+            orderedMessages.map(async (msg) => {
+                const message = { ...msg };
+
+                // If message is deleted, clear text and mediaUrl
+                if (message.isDeleted) {
+                    message.message = "";
+                    message.mediaUrl = null;
+                    message.type = "text";
+                } 
+                // Otherwise, sign media URL if it's not text
+                else if (message.type !== "text" && message.mediaUrl) {
+                    try {
+                        message.mediaUrl = await getPresignedUrl({ key: message.mediaUrl });
+                    } catch (err) {
+                        logger.error({ error: err.message }, "Failed to sign media URL");
+                    }
+                }
+
+                return message;
+            })
+        );
+
+        const nextCursor = hasMore && processedMessages.length
+            ? processedMessages[0].createdAt
             : null;
 
         return sendRes(res, 200, true, "Messages fetched successfully", {
-            messages: orderedMessages,
+            messages: processedMessages,
             nextCursor,
             hasMore,
             lastMessage: chat.lastMessage,
