@@ -1,8 +1,14 @@
 import Profile from "../models/profileSchema.js";
+import ChatThread from "../models/chatThread.js";
 import Match from "../models/Match.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
 import { getPresignedUrl } from "../services/s3_Service.js";
+
+const getLatestChatThreadId = async (matchId) => {
+    const chatThread = await ChatThread.findOne({ matchId }).sort({ createdAt: -1 }).lean();
+    return chatThread?._id;
+}
 
 export const getMatches = async (req, res) => {
     try {
@@ -36,6 +42,7 @@ export const getMatches = async (req, res) => {
 
             return {
                 ...match,
+                chatThreadId: await getLatestChatThreadId(match._id),
                 userOneId: { ...userOne, images: null, avatar: userOneAvatar },
                 userTwoId: { ...userTwo, images: null, avatar: userTwoAvatar },
             };

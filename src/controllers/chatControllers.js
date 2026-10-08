@@ -3,7 +3,7 @@ import ChatThread from "../models/chatThread.js";
 import Profile from "../models/profileSchema.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
-import { getPresignedUrl } from "../services/s3_Service.js";
+import { getPresignedUrl, getPresignedUrls, uploadMultipleFiles } from "../services/s3_Service.js";
 import { sendChatNotification } from "../sockets/sendChatNotification.js";
 
 // Get authenticated user's profile
@@ -360,6 +360,45 @@ export const handleReportMessage = async (req, res) => {
         });
     } catch (error) {
         logger.error({ error: error.message, stack: error.stack }, "Failed to report message");
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};
+
+export const handleUploadMediaImage = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        const newFiles = req.files || [];
+
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+        if (!newFiles.length) return sendRes(res, 400, false, "Image is required");
+
+        // Max 1-2 images can be uploaded
+        if (newFiles.length > 2) return sendRes(res, 400, false, "Maximum 2 images can be uploaded");
+
+        // Allowed formats and size limit (20MB in bytes)
+        const allowedMimeTypes = ['image/jpeg', 'image/jpg', 'image/png'];
+        const maxFileSize = 20 * 1024 * 1024; // 20MB
+
+        for (const file of newFiles) {
+            if (!allowedMimeTypes.includes(file.mimetype)) {
+                return sendRes(res, 400, false, "Only PNG, JPG, and JPEG images are allowed");
+            }
+            if (file.size > maxFileSize) {
+                return sendRes(res, 400, false, "Image size must not exceed 20MB");
+            }
+        }
+
+        const newKeys = await uploadMultipleFiles({
+            files: newFiles,
+            folder: `dating/chat/media/${id}`,
+        });
+
+        const signUrls = await getPresignedUrls({ keys: newKeys });
+
+        return sendRes(res, 200, true, "Image uploaded successfully", { signUrls });
+
+    } catch (error) {
+        logger.error({ error: error.message, stack: error.stack }, "Failed to upload media image");
         return sendRes(res, 500, false, "Internal server error");
     }
 };
