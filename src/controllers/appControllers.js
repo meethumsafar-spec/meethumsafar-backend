@@ -11,6 +11,7 @@ import axios from "axios";
 import { sendSms } from "../services/twilioService.js";
 import { calculateAge, formatDistance } from "../utils/helper.js";
 import { getPresignedUrl, getPresignedUrls } from "../services/s3_Service.js";
+import { getBlockedProfileIds } from "../utils/blockHelper.js";
 
 const MIN_DISTANCE = 0.1;
 const MAX_DISTANCE = 100;
@@ -62,11 +63,16 @@ export const handleGetProfiles = async (req, res) => {
       return sendRes(res, 400, false, "Please update your location first");
     }
 
+    const excludeProfiles = await getBlockedProfileIds(currentProfile._id);
+
     const [longitude, latitude] = currentProfile.location.coordinates;
 
     // Base profile filters for $geoNear stage
     const geoQuery = {
-      _id: { $ne: currentProfile._id }, // Exclude self
+      _id: { 
+        $ne: currentProfile._id,
+        ...(excludeProfiles?.length ? { $nin: excludeProfiles } : {}),
+      }, // Exclude self
       status: "active",
     };
 
@@ -748,6 +754,8 @@ export const handleNearbyProfiles = async (req, res) => {
       Preferences.findOne({ userId }).lean(),
     ]);
 
+    const excludeProfiles = await getBlockedProfileIds(profile._id);
+
     if (!profile?.location?.coordinates?.length) {
       return sendRes(res, 400, false, "Your location is not available");
     }
@@ -797,6 +805,8 @@ export const handleNearbyProfiles = async (req, res) => {
 
     const excludedProfileIds = new Set();
     excludedProfileIds.add(profile._id.toString());
+
+    excludeProfiles.forEach((id) => excludedProfileIds.add(id.toString()));
 
     interactions.forEach((item) => {
       const isSender = item.fromUserId.toString() === profile._id.toString();

@@ -804,6 +804,39 @@ export const forgotPasswordUpdate = async (req, res) => {
   }
 };
 
+export const handleDeleteAccount = async (req, res) => {
+  try {
+    const { id } = req.user || {};
+
+    if (!id) {
+      return sendRes(res, 401, false, "Authentication required");
+    }
+
+    const user = await User.findById(id);
+
+    if (!user) {
+      return sendRes(res, 404, false, "User not found");
+    }
+
+    if (user.status !== "active") {
+      return sendRes(res, 403, false, "User account is not active");
+    }
+
+    user.status = "deleted";
+    await user.save();
+
+    logger.info(
+      { userId: user._id.toString() },
+      "Account deleted successfully"
+    );
+
+    return sendRes(res, 200, true, "Account deleted successfully");
+  } catch (error) {
+    logger.error(error);
+    return sendRes(res, 500, false, "Internal server error");
+  }
+}
+
 /*
 |--------------------------------------------------------------------------
 | LOGOUT

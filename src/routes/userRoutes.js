@@ -1,5 +1,5 @@
 import express from "express";
-import { initRegistration, verifyPhoneOtp, resendPhoneOtp, logout, signInUsingOtp, SignInVerifyPhoneOtp, signIn, forgotPasswordPhone, forgotPasswordPhoneVerify, forgotPasswordUpdate } from "../controllers/userControllers.js";
+import { initRegistration, verifyPhoneOtp, resendPhoneOtp, logout, signInUsingOtp, SignInVerifyPhoneOtp, signIn, forgotPasswordPhone, forgotPasswordPhoneVerify, forgotPasswordUpdate, handleDeleteAccount } from "../controllers/userControllers.js";
 import userAuth from "../middleware/userAuth.js";
 import forgotPasswordAuth from "../middleware/forgotPasswordAuth.js";
 
@@ -20,6 +20,7 @@ router.post("/forgot-password/phone", forgotPasswordPhone);
 router.post("/forgot-password/otp", forgotPasswordAuth, forgotPasswordPhoneVerify);
 router.put("/forgot-password/password", forgotPasswordAuth, forgotPasswordUpdate);
 
+router.delete("/delete/account", userAuth, handleDeleteAccount);
 router.post("/logout", userAuth, logout);
 
 export default router;

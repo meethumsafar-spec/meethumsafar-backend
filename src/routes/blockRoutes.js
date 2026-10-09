@@ -4,7 +4,7 @@ import { handleBlockUser, handleUnblockUser } from "../controllers/blockControll
 
 const router = express.Router();
 
-router.post("/block", userAuth, handleBlockUser);
-router.post("/unblock", userAuth, handleUnblockUser);
+router.post("/:profileId/block", userAuth, handleBlockUser);
+router.post("/:profileId/unblock", userAuth, handleUnblockUser);
 
 export default router;

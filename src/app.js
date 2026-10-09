@@ -16,6 +16,7 @@ import appRoutes from "./routes/appRoutes.js";
 import helpRoutes from "./routes/helpRoutes.js";
 import notificationRoutes from "./routes/notificationRoutes.js";
 import matchRoutes from "./routes/matchRoutes.js";
+import blockProfileRoutes from "./routes/blockRoutes.js";
 
 const app = express();
 
@@ -135,6 +136,7 @@ app.use(`${basePath}/chat`, chatRoutes);
 app.use(`${basePath}/app`, appRoutes);
 app.use(`${basePath}/help`, helpRoutes);
 app.use(`${basePath}/notifications`, notificationRoutes);
+app.use(`${basePath}/profile-block`, blockProfileRoutes);
 
 
 /*
