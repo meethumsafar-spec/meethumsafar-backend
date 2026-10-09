@@ -31,4 +31,8 @@ export const sendSms = async ({ to, body }) => {
   }
 };
 
+export const handleOtpSend = async ({ phone, otp }) => {
+  console.log("OTP sent to ", phone, ":", otp);
+};
+
 export default client;

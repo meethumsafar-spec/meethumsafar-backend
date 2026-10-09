@@ -11,6 +11,7 @@ import BlockedToken from "../models/BlockedToken.js";
 import { isValidEmail, isValidPhoneNumber } from "../validations/phone.js";
 import { hashPassword, isValidPassword, validatePassword } from "../services/password.js";
 import { getIOFromReq } from "../utils/getIoFromReq.js";
+import { handleOtpSend } from "../services/twilioService.js";
 
 /*
 |--------------------------------------------------------------------------
@@ -51,7 +52,7 @@ export const initRegistration = async (req, res) => {
     }
 
     const { code, expiresAt } = generateOtp(3);
-    console.log({ code, expiresAt });
+    setImmediate(async () => await handleOtpSend({ phone, otp: code }));
 
     const newUser = await User.findOneAndUpdate(
       { phone },
@@ -424,6 +425,7 @@ export const resendPhoneOtp = async (req, res) => {
     */
 
     const { code, expiresAt } = generateOtp(3);
+    setImmediate(async () => await handleOtpSend({ phone, otp: code }));
 
     user.otp = {
       code,
@@ -548,7 +550,7 @@ export const signInUsingOtp = async (req, res) => {
     }
 
     const { code, expiresAt } = generateOtp();
-    console.log("Sign in OTP: ",{ code, expiresAt });
+    setImmediate(async () => await handleOtpSend({ phone, otp: code }));
     user.otp = {
       code,
       expiresAt,
@@ -666,7 +668,7 @@ export const forgotPasswordPhone = async (req, res) => {
     }
 
     const { code, expiresAt } = generateOtp();
-    console.log("Forgot password OTP: ",{ code, expiresAt });
+    setImmediate(async () => await handleOtpSend({ phone, otp: code }));
 
     user.otp = {
       code,
