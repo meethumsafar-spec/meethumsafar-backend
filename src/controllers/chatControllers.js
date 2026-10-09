@@ -52,17 +52,36 @@ export const handleGetChatThreads = async (req, res) => {
             query._id = { $lt: cursor };
         }
 
-        const threads = await ChatThread.find(query)
-            .sort({ _id: -1 })
-            .limit(limit + 1)
-            .select("_id participants status updatedAt")
-            .lean();
+        const threads = await ChatThread.aggregate([
+            { $match: query },
+            {
+                $lookup: {
+                    from: "matches",
+                    localField: "matchId",
+                    foreignField: "_id",
+                    as: "match",
+                },
+            },
+            { $unwind: "$match" },
+            { $match: { "match.status": "active" } },
+            { $sort: { _id: -1 } },
+            { $limit: limit + 1 },
+            {
+                $project: {
+                    _id: 1,
+                    participants: 1,
+                    status: 1,
+                    updatedAt: 1,
+                    matchId: {
+                        _id: "$match._id",
+                        status: "$match.status",
+                    },
+                },
+            },
+        ]);
 
         const hasNextPage = threads.length > limit;
-
-        if (hasNextPage) {
-            threads.pop();
-        }
+        if (hasNextPage) threads.pop();
 
         const nextCursor = hasNextPage
             ? threads[threads.length - 1]?._id || null
@@ -71,7 +90,8 @@ export const handleGetChatThreads = async (req, res) => {
         const formattedThreads = await Promise.all(
             threads.map(async (thread) => {
                 const opponent = thread.participants.find(
-                    (participantId) => participantId.toString() !== profile._id.toString()
+                    (participantId) =>
+                        participantId.toString() !== profile._id.toString()
                 );
 
                 if (!opponent) {
@@ -80,6 +100,8 @@ export const handleGetChatThreads = async (req, res) => {
                         status: thread.status,
                         updatedAt: thread.updatedAt,
                         user: null,
+                        lastMessage: null,
+                        lastMessageAt: null,
                     };
                 }
 
@@ -93,19 +115,23 @@ export const handleGetChatThreads = async (req, res) => {
                         status: thread.status,
                         updatedAt: thread.updatedAt,
                         user: null,
+                        lastMessage: null,
+                        lastMessageAt: null,
                     };
                 }
 
-                const avatar = opponentProfile.images?.[0]
-                    ? await getPresignedUrl({ key: opponentProfile.images[0] })
-                    : null;
-                const threadId = thread._id?.toString();
-                const latestChat = await getChatByThreadId(threadId);
-                console.log(`Latest chat for thread ${threadId}:`, latestChat);
+                const [avatar, latestChat] = await Promise.all([
+                    opponentProfile.images?.[0]
+                        ? getPresignedUrl({ key: opponentProfile.images[0] })
+                        : null,
+                    getChatByThreadId(thread._id.toString()),
+                ]);
+
                 return {
                     _id: thread._id,
                     status: thread.status,
                     updatedAt: thread.updatedAt,
+                    matchId: thread.matchId,
                     user: {
                         _id: opponentProfile._id,
                         userId: opponentProfile.userId,
@@ -119,19 +145,13 @@ export const handleGetChatThreads = async (req, res) => {
             })
         );
 
-        return sendRes(
-            res,
-            200,
-            true,
-            "Chat threads fetched successfully",
-            {
-                threads: formattedThreads,
-                pagination: {
-                    hasNextPage,
-                    nextCursor,
-                },
-            }
-        );
+        return sendRes(res, 200, true, "Chat threads fetched successfully", {
+            threads: formattedThreads,
+            pagination: {
+                hasNextPage,
+                nextCursor,
+            },
+        });
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");

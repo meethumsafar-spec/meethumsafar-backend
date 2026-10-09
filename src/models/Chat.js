@@ -121,7 +121,6 @@ const chatSchema = new mongoose.Schema(
             type: mongoose.Schema.Types.ObjectId,
             ref: "ChatThread",
             required: true,
-            unique: true,
             index: true,
         },
 

@@ -1,6 +1,7 @@
 import express from "express";
-import { initRegistration, verifyPhoneOtp, resendPhoneOtp, logout, signInUsingOtp, SignInVerifyPhoneOtp, signIn } from "../controllers/userControllers.js";
+import { initRegistration, verifyPhoneOtp, resendPhoneOtp, logout, signInUsingOtp, SignInVerifyPhoneOtp, signIn, forgotPasswordPhone, forgotPasswordPhoneVerify, forgotPasswordUpdate } from "../controllers/userControllers.js";
 import userAuth from "../middleware/userAuth.js";
+import forgotPasswordAuth from "../middleware/forgotPasswordAuth.js";
 
 const router = express.Router();
 
@@ -13,7 +14,11 @@ router.post("/email/sign-in", signIn);
 
 // sign-in with phone
 router.post("/phone/sign-in", signInUsingOtp);
-router.post("/phone/otp", userAuth, SignInVerifyPhoneOtp);
+router.post("/phone/otp", forgotPasswordAuth, SignInVerifyPhoneOtp);
+
+router.post("/forgot-password/phone", forgotPasswordPhone);
+router.post("/forgot-password/otp", forgotPasswordAuth, forgotPasswordPhoneVerify);
+router.put("/forgot-password/password", forgotPasswordAuth, forgotPasswordUpdate);
 
 router.post("/logout", userAuth, logout);
 

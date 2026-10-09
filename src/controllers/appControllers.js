@@ -3,6 +3,8 @@ import User from "../models/User.js";
 import Profile from "../models/profileSchema.js";
 import Preferences from "../models/Preferences.js";
 import Interaction from "../models/Interaction.js";
+import Match from "../models/Match.js";
+import ChatThread from "../models/chatThread.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
 import axios from "axios";
@@ -309,7 +311,7 @@ export const handleGetProfiles = async (req, res) => {
   }
 };
 
-export const handleGetSingleProfile = async (req, res) => {
+export const handleGetSingleProfile_ = async (req, res) => {
   try {
     const {profileId} = req.params;
     const userId = req.user?.id;
@@ -466,6 +468,258 @@ export const handleGetSingleProfile = async (req, res) => {
         display_distance: formatDistance(distance),
       },
     );
+  } catch (error) {
+    logger.error(
+      {
+        error: error.message,
+        stack: error.stack,
+      },
+      "Failed to fetch single profile",
+    );
+
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
+const getRelationship = ({ match, myInteraction, theirInteraction, thread }) => {
+  // Active match -> unmatch + chat
+  if (match?.status === "active") {
+    const actions = ["unmatch"];
+    if (thread?.status !== "blocked") actions.push("chat");
+
+    return { current_status: "matched", actions };
+  }
+
+  // Previously unmatched: start fresh, ignore old interactions
+  if (match?.status === "unmatched") {
+    return { current_status: "none", actions: ["super_like", "reject"] };
+  }
+
+  // I already acted on them
+  if (myInteraction) {
+    if (myInteraction.type === "like") {
+      return { current_status: "liked", actions: [] };
+    }
+    if (myInteraction.type === "superlike") {
+      return { current_status: "super_liked", actions: [] };
+    }
+    if (myInteraction.type === "reject") {
+      return { current_status: "rejected", actions: ["like"] };
+    }
+  }
+
+  // They liked me (their rejects are intentionally ignored so they never leak)
+  if (theirInteraction?.type === "like") {
+    return { current_status: "liked_you", actions: ["accept", "reject"] };
+  }
+  if (theirInteraction?.type === "superlike") {
+    return { current_status: "super_liked_you", actions: ["accept", "reject"] };
+  }
+
+  // Unknown
+  return { current_status: "none", actions: ["super_like", "like", "reject"] };
+};
+
+export const handleGetSingleProfile = async (req, res) => {
+  try {
+    const { profileId } = req.params;
+    const userId = req.user?.id;
+
+    if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+      return sendRes(res, 401, false, "Unauthorized");
+    }
+
+    if (!profileId || !mongoose.Types.ObjectId.isValid(profileId)) {
+      return sendRes(res, 400, false, "Invalid profile id");
+    }
+
+    const currentProfile = await Profile.findOne({
+      userId,
+      status: "active",
+    })
+      .select("_id location")
+      .lean();
+
+    if (!currentProfile?.location?.coordinates?.length) {
+      return sendRes(res, 400, false, "Your location is not available");
+    }
+
+    const [longitude, latitude] = currentProfile.location.coordinates;
+
+    const profiles = await Profile.aggregate([
+      {
+        $geoNear: {
+          near: {
+            type: "Point",
+            coordinates: [longitude, latitude],
+          },
+          key: "location",
+          distanceField: "distanceMeters",
+          spherical: true,
+          query: {
+            _id: new mongoose.Types.ObjectId(profileId),
+            status: "active",
+            userId: {
+              $ne: new mongoose.Types.ObjectId(userId),
+            },
+          },
+        },
+      },
+      {
+        $lookup: {
+          from: User.collection.name,
+          localField: "userId",
+          foreignField: "_id",
+          pipeline: [
+            {
+              $match: {
+                status: "active",
+              },
+            },
+            {
+              $project: {
+                socketId: 1,
+              },
+            },
+          ],
+          as: "user",
+        },
+      },
+      {
+        $unwind: "$user",
+      },
+      {
+        $addFields: {
+          age: {
+            $cond: [
+              { $ne: ["$dob", null] },
+              {
+                $dateDiff: {
+                  startDate: "$dob",
+                  endDate: "$$NOW",
+                  unit: "year",
+                },
+              },
+              null,
+            ],
+          },
+          distance: {
+            $divide: ["$distanceMeters", 1000],
+          },
+        },
+      },
+      {
+        $project: {
+          userId: 1,
+          images: 1,
+          fullName: 1,
+          about: 1,
+          dob: 1,
+          gender: 1,
+          height: 1,
+          profession: 1,
+          professionDetails: 1,
+          interests: 1,
+          lookingFor: 1,
+          whatImReallyInto: 1,
+          lifestyle: 1,
+          prompts: 1,
+          profileVerified: 1,
+          age: 1,
+          distance: 1,
+          "user.socketId": 1,
+        },
+      },
+    ]);
+
+    const profile = profiles[0];
+
+    if (!profile) {
+      return sendRes(res, 404, false, "Profile not found");
+    }
+
+    // Interactions and match are keyed by Profile ids
+    const myProfileId = currentProfile._id;
+    const opponentProfileId = profile._id;
+
+    const [myInteraction, theirInteraction, match] = await Promise.all([
+      Interaction.findOne({
+        fromUserId: myProfileId,
+        toUserId: opponentProfileId,
+      })
+        .select("type")
+        .lean(),
+
+      Interaction.findOne({
+        fromUserId: opponentProfileId,
+        toUserId: myProfileId,
+      })
+        .select("type")
+        .lean(),
+
+      Match.findOne({
+        $or: [
+          { userOneId: myProfileId, userTwoId: opponentProfileId },
+          { userOneId: opponentProfileId, userTwoId: myProfileId },
+        ],
+      })
+        .select("_id status")
+        .lean(),
+    ]);
+
+    let thread = null;
+
+    if (match?.status === "active") {
+      thread = await ChatThread.findOne({ matchId: match._id })
+        .select("_id status")
+        .lean();
+    }
+
+    const { current_status, actions } = getRelationship({
+      match,
+      myInteraction,
+      theirInteraction,
+      thread,
+    });
+
+    const images = Array.isArray(profile.images)
+      ? await getPresignedUrls({ keys: profile.images })
+      : [];
+
+    const distance = Number(profile.distance || 0);
+
+    const online = Boolean(
+      profile.user?.socketId && profile.user.socketId.trim(),
+    );
+
+    return sendRes(res, 200, true, "Profile fetched successfully", {
+      id: profile._id,
+      userId: profile.userId,
+      fullName: profile.fullName,
+      about: profile.about,
+      dob: profile.dob,
+      age: profile.age,
+      gender: profile.gender,
+      height: profile.height,
+      profession: profile.profession,
+      professionDetails: profile.professionDetails,
+      interests: profile.interests,
+      lookingFor: profile.lookingFor,
+      whatImReallyInto: profile.whatImReallyInto,
+      lifestyle: profile.lifestyle,
+      prompts: profile.prompts,
+      images,
+      profileVerified: Boolean(profile.profileVerified),
+      online,
+      distance: Number(distance.toFixed(1)),
+      display_distance: formatDistance(distance),
+
+      // relationship with the viewer
+      current_status,
+      actions,
+      matchId: match?.status === "active" ? match._id : null,
+      chatThreadId: thread?._id || null,
+    });
   } catch (error) {
     logger.error(
       {

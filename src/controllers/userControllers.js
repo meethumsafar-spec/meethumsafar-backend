@@ -9,7 +9,8 @@ import {
 import logger from "../utils/logger.js";
 import BlockedToken from "../models/BlockedToken.js";
 import { isValidEmail, isValidPhoneNumber } from "../validations/phone.js";
-import { isValidPassword, validatePassword } from "../services/password.js";
+import { hashPassword, isValidPassword, validatePassword } from "../services/password.js";
+import { getIOFromReq } from "../utils/getIoFromReq.js";
 
 /*
 |--------------------------------------------------------------------------
@@ -547,7 +548,7 @@ export const signInUsingOtp = async (req, res) => {
     }
 
     const { code, expiresAt } = generateOtp();
-
+    console.log("Sign in OTP: ",{ code, expiresAt });
     user.otp = {
       code,
       expiresAt,
@@ -645,6 +646,163 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
   }
 };
 
+// TODO: Forgot password with phone
+export const forgotPasswordPhone = async (req, res) => {
+  try {
+    const { phone } = req.body || {};
+
+    if (!phone || !isValidPhoneNumber(phone)) {
+      return sendRes(res, 400, false, "Valid phone number is required");
+    }
+
+    const user = await User.findOne({ phone });
+
+    if (!user) {
+      return sendRes(res, 404, false, "User not found");
+    }
+
+    if (user.status !== "active") {
+      return sendRes(res, 403, false, "User account is not active");
+    }
+
+    const { code, expiresAt } = generateOtp();
+    console.log("Forgot password OTP: ",{ code, expiresAt });
+
+    user.otp = {
+      code,
+      expiresAt,
+      attempts: 0,
+    };
+
+    await user.save();
+
+    const token = generateToken({
+      id: user._id.toString(),
+      role: "user",
+      purpose: "phone_verification",
+    })
+
+    setAuthCookie(res, token);
+
+    // await sendSms(phone, code);
+
+    logger.info(
+      { userId: user._id.toString() },
+      "Forgot password OTP generated"
+    );
+
+    return sendRes(res, 200, true, "OTP sent successfully");
+
+  } catch (error) {
+    logger.error(error);
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
+export const forgotPasswordPhoneVerify = async (req, res) => {
+  try {
+    const { code } = req.body || {};
+
+    if (!code || !/^\d{6}$/.test(code)) {
+      return sendRes(res, 400, false, "Valid OTP is required");
+    }
+
+    const { id, purpose } = req.user || {};
+
+    if (!id || purpose !== "phone_verification") {
+      return sendRes(res, 401, false, "Invalid verification session");
+    }
+
+    const user = await User.findById(id).select("otp status");
+
+    if (!user) {
+      return sendRes(res, 404, false, "User not found");
+    }
+
+    if (user.status !== "active") {
+      return sendRes(res, 403, false, "User account is not active");
+    }
+
+    if (!user.otp?.code || !user.otp?.expiresAt) {
+      return sendRes(res, 400, false, "OTP not found or expired");
+    }
+
+    if (user.otp.attempts >= 3) {
+      user.otp = undefined;
+      await user.save();
+      removeAuthCookie(res);
+      return sendRes(res, 429, false, "Too many invalid OTP attempts");
+    }
+
+    const isValid = verifyOtp(user.otp, code);
+
+    if (!isValid) {
+      user.otp.attempts += 1;
+      await user.save();
+      return sendRes(res, 400, false, "Invalid or expired OTP");
+    }
+
+    const accessToken = generateToken({
+      id: user._id.toString(),
+      role: "user",
+      purpose: "grant_access_password",
+    });
+
+    setAuthCookie(res, accessToken);
+
+    logger.info(
+      { userId: user._id.toString() },
+      "Phone verification successful"
+    );
+
+    return sendRes(res, 200, true, "Phone number verified successfully");
+  } catch (error) {
+    logger.error(error);
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
+export const forgotPasswordUpdate = async (req, res) => {
+  try {
+    const { password, confirmPassword } = req.body || {};
+    const { id, purpose } = req.user || {};
+
+    if (!id || purpose !== "grant_access_password") {
+      return sendRes(res, 401, false, "Invalid verification session");
+    }
+
+    if (password !== confirmPassword) {
+      return sendRes(res, 400, false, "Passwords do not match");
+    }
+
+    const validPassword = isValidPassword(password);
+
+    if (!validPassword) {
+      return sendRes(res, 400, false, "Password must be at least 8 characters long");
+    }
+
+    const user = await User.findById(id).select("password");
+
+    if (!user) {
+      return sendRes(res, 404, false, "User not found");
+    }
+
+    user.password = await hashPassword(password);
+    await user.save();
+
+    logger.info(
+      { userId: user._id.toString() },
+      "Password updated successfully"
+    );
+
+    removeAuthCookie(res);
+
+    return sendRes(res, 200, true, "Password updated successfully");
+  } catch (error) {
+    logger.error(error);
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
 
 /*
 |--------------------------------------------------------------------------
@@ -654,70 +812,83 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
 
 export const logout = async (req, res) => {
   try {
-    const {
-      id,
-      tokenId,
-      exp,
-    } = req.user || {};
+    const { id, tokenId, exp } = req.user || {};
+    const { socketId } = req.body || {};
 
     /*
     |--------------------------------------------------------------------------
-    | No authenticated token
+    | No authenticated token: just clear the cookie
     |--------------------------------------------------------------------------
     */
-
     if (!id || !tokenId || !exp) {
       removeAuthCookie(res);
+      return sendRes(res, 200, true, "Logged out successfully");
+    }
 
-      return sendRes(
-        res,
-        200,
-        true,
-        "Logged out successfully"
+    /*
+    |--------------------------------------------------------------------------
+    | 1. Blacklist the JWT FIRST, so a reconnect with it is rejected.
+    |    Upsert makes a double logout safe (no duplicate jti error).
+    |--------------------------------------------------------------------------
+    */
+    await BlockedToken.updateOne(
+      { jti: tokenId },
+      {
+        $setOnInsert: {
+          jti: tokenId,
+          userId: id,
+          expiresAt: new Date(exp * 1000),
+        },
+      },
+      { upsert: true },
+    );
+
+    /*
+    |--------------------------------------------------------------------------
+    | 2. Close the live socket(s). SocketUserLeave runs on "disconnect" and
+    |    handles User.socketId and the offline broadcast, so don't touch
+    |    socketId here. A failure here must not fail the logout.
+    |--------------------------------------------------------------------------
+    */
+    try {
+      const io = getIOFromReq(req);
+
+      if (io) {
+        if (socketId) {
+          // This device only. Verify the socket belongs to the caller.
+          const socket = io.sockets.sockets.get(socketId);
+
+          if (socket && String(socket.user?.id) === String(id)) {
+            socket.disconnect(true);
+          }
+        } else {
+          // No socket id sent: close all of this user's sockets
+          io.in(String(id)).disconnectSockets(true);
+        }
+      }
+    } catch (socketError) {
+      logger.error(
+        { error: socketError.message, userId: id },
+        "Logout: failed to disconnect socket",
       );
     }
 
     /*
     |--------------------------------------------------------------------------
-    | Blacklist JWT until its natural expiration
+    | 3. Remove cookie
     |--------------------------------------------------------------------------
     */
-
-    await BlockedToken.create({
-      jti: tokenId,
-      userId: id,
-      expiresAt: new Date(exp * 1000),
-    });
-
-    /*
-    |--------------------------------------------------------------------------
-    | Remove cookie
-    |--------------------------------------------------------------------------
-    */
-
     removeAuthCookie(res);
 
-    logger.info(
-      {
-        userId: id,
-      },
-      "User logged out successfully"
-    );
+    logger.info({ userId: id }, "User logged out successfully");
 
-    return sendRes(
-      res,
-      200,
-      true,
-      "Logged out successfully"
-    );
+    return sendRes(res, 200, true, "Logged out successfully");
   } catch (error) {
-    logger.error(error);
-
-    return sendRes(
-      res,
-      500,
-      false,
-      error.message
+    logger.error(
+      { error: error.message, stack: error.stack },
+      "Failed to logout",
     );
+
+    return sendRes(res, 500, false, "Internal server error");
   }
 };
