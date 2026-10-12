@@ -11,6 +11,12 @@ const profileBoostSchema = new Schema(
       required: true,
       index: true,
     },
+    orderId: {
+      type: Schema.Types.ObjectId,
+      ref: "RazorpayOrder",
+      required: true,
+      unique: true,
+    },
     planId: {
       type: String,
       required: true,
@@ -18,6 +24,7 @@ const profileBoostSchema = new Schema(
     startedAt: {
       type: Date,
       required: true,
+      index: true,
     },
     expiresAt: {
       type: Date,

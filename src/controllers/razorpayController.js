@@ -1,10 +1,12 @@
 
+import mongoose from "mongoose";
 import crypto from "crypto";
 import env from "../config/env.js";
 import razorpay from "../config/razorpay.js";
 import RazorpayOrder from "../models/RazorpayOrder.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
+import { fulfillPaidOrder } from "../services/fulfillmentService.js";
 
 export const purchasePlans = {
   boost: {
@@ -102,7 +104,7 @@ export const createRzOrder = async (req, res) => {
 };
 
 
-export const handleRzWebhook = async (req, res) => {
+export const handleRzWebhook_ = async (req, res) => {
   try {
     const signature = req.headers["x-razorpay-signature"];
     const eventId = req.headers["x-razorpay-event-id"];
@@ -223,5 +225,120 @@ export const handleRzWebhook = async (req, res) => {
       false,
       "Failed to process Razorpay webhook."
     );
+  }
+};
+
+export const handleRzWebhook = async (req, res) => {
+  const signature = req.headers["x-razorpay-signature"];
+  const eventId = req.headers["x-razorpay-event-id"];
+  const webhookSecret = env.RZ_PAY.WEBHOOK_SECRET;
+
+  if (!signature || !webhookSecret || !Buffer.isBuffer(req.body)) {
+    return sendRes(res, 400, false, "Invalid webhook request.");
+  }
+
+  if (!/^[a-f\d]{64}$/i.test(signature)) {
+    return sendRes(res, 400, false, "Invalid webhook signature.");
+  }
+
+  const expectedSignature = crypto
+    .createHmac("sha256", webhookSecret)
+    .update(req.body)
+    .digest("hex");
+
+  const receivedBuffer = Buffer.from(signature, "hex");
+  const expectedBuffer = Buffer.from(expectedSignature, "hex");
+
+  if (
+    receivedBuffer.length !== expectedBuffer.length ||
+    !crypto.timingSafeEqual(receivedBuffer, expectedBuffer)
+  ) {
+    return sendRes(res, 400, false, "Webhook signature verification failed.");
+  }
+
+  let event;
+
+  try {
+    event = JSON.parse(req.body.toString("utf8"));
+  } catch {
+    return sendRes(res, 400, false, "Invalid webhook payload.");
+  }
+
+  try {
+    if (event.event === "payment.failed") {
+      const failedPayment = event.payload?.payment?.entity;
+
+      if (failedPayment?.order_id) {
+        await RazorpayOrder.updateOne(
+          {
+            razorpayOrderId: failedPayment.order_id,
+            status: { $nin: ["paid"] },
+          },
+          { $set: { status: "attempted" } }
+        );
+      }
+
+      return res.status(200).json({ received: true });
+    }
+
+    if (event.event !== "payment.captured") {
+      return res.status(200).json({ received: true });
+    }
+
+    const payment = event.payload?.payment?.entity;
+
+    if (!payment?.order_id || !payment?.id || payment.status !== "captured") {
+      return sendRes(res, 400, false, "Invalid captured payment payload.");
+    }
+
+    // Find the order outside of a transaction
+    const order = await RazorpayOrder.findOne({
+      razorpayOrderId: payment.order_id,
+    });
+
+    if (!order) {
+      throw new Error("Order not found for captured payment.");
+    }
+
+    if (
+      payment.amount !== order.amount ||
+      payment.currency !== order.currency
+    ) {
+      throw new Error("Captured payment does not match order amount or currency.");
+    }
+
+    if (
+      order.razorpayPaymentId &&
+      order.razorpayPaymentId !== payment.id
+    ) {
+      throw new Error("Order is already associated with another payment.");
+    }
+
+    if (order.fulfillmentStatus === "completed") {
+      return res.status(200).json({ received: true, eventId: eventId || undefined });
+    }
+
+    order.status = "paid";
+    order.razorpayPaymentId = payment.id;
+    order.paidAt = order.paidAt || new Date();
+    order.fulfillmentStatus = "processing";
+    await order.save();
+
+    // Pass null or omit the session parameter in your fulfillment service if it requires one
+    await fulfillPaidOrder(order, payment);
+
+    order.fulfillmentStatus = "completed";
+    await order.save();
+
+    return res.status(200).json({
+      received: true,
+      eventId: eventId || undefined,
+    });
+  } catch (error) {
+    logger.error(
+      `handleRzWebhook: ${error?.stack || error?.message || error}`
+    );
+
+    return sendRes(res, 500, false, "Failed to process Razorpay webhook.");
   }
 };
