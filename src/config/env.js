@@ -53,6 +53,12 @@ const env = {
     API_SECRET: process.env.TWILIO_API_SECRET,
   },
 
+  RZ_PAY: {
+    KEY_ID: process.env.RAZORPAY_KEY_ID,
+    KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
+    WEBHOOK_SECRET: process.env.RAZORPAY_WEBHOOK_SECRET
+  },
+
   CLIENT_URL: process.env.CLIENT_URL || "http://localhost:3000",
 };
 

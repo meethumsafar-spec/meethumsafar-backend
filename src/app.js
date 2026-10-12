@@ -17,6 +17,9 @@ import helpRoutes from "./routes/helpRoutes.js";
 import notificationRoutes from "./routes/notificationRoutes.js";
 import matchRoutes from "./routes/matchRoutes.js";
 import blockProfileRoutes from "./routes/blockRoutes.js";
+import premiumRoutes from "./routes/premiumRoutes.js";
+import razorpayRoutes from "./routes/razorpayRoutes.js";
+import { handleRzWebhook } from "./controllers/razorpayController.js";
 
 const app = express();
 
@@ -72,6 +75,18 @@ if (env.NODE_ENV !== "test") {
 } else {
   app.use(morgan("tiny"));
 }
+
+/*
+|--------------------------------------------------------------------------
+| Razorpay Webhook — must run before JSON body parsing
+|--------------------------------------------------------------------------
+*/
+
+app.post(
+  "/api/v1/rz/webhook",
+  express.raw({ type: "application/json" }),
+  handleRzWebhook
+);
 
 /*
 |--------------------------------------------------------------------------
@@ -137,6 +152,8 @@ app.use(`${basePath}/app`, appRoutes);
 app.use(`${basePath}/help`, helpRoutes);
 app.use(`${basePath}/notifications`, notificationRoutes);
 app.use(`${basePath}/profile-block`, blockProfileRoutes);
+app.use(`${basePath}/premium`, premiumRoutes);
+app.use(`${basePath}/rz`, razorpayRoutes);
 
 
 /*
