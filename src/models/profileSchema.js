@@ -166,6 +166,18 @@ const profileSchema = new mongoose.Schema(
       default: [],
     },
 
+    referralCode: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
+    joiningCode: {
+      type: String,
+      trim: true,
+      default: null,
+    },
+
     profileVerified: {
       type: Boolean,
       default: false,

@@ -602,3 +602,50 @@ export const handleUploadMediaImage = async (req, res) => {
         return sendRes(res, 500, false, "Internal server error");
     }
 };
+
+export const handleUploadMediaAudio = async (req, res) => {
+    try {
+        const { id } = req.user || {};
+        const newFiles = req.files || [];
+
+        if (!id) return sendRes(res, 401, false, "Authentication required");
+        if (!newFiles.length) return sendRes(res, 400, false, "Audio file is required");
+
+        // Max 1 audio file can be uploaded at a time (adjust limit if needed)
+        if (newFiles.length > 1) return sendRes(res, 400, false, "Maximum 1 audio file can be uploaded");
+
+        // Allowed audio formats and size limit (e.g., 50MB in bytes)
+        const allowedMimeTypes = [
+            'audio/mpeg',     // .mp3
+            'audio/mp4',      // .m4a
+            'audio/aac',      // .aac
+            'audio/wav',      // .wav
+            'audio/ogg',      // .ogg
+            'audio/webm',     // .webm
+            'audio/x-m4a'     // alternative m4a
+        ];
+        const maxFileSize = 50 * 1024 * 1024; // 50MB
+
+        for (const file of newFiles) {
+            if (!allowedMimeTypes.includes(file.mimetype)) {
+                return sendRes(res, 400, false, "Only MP3, M4A, AAC, WAV, OGG, and WEBM audio files are allowed");
+            }
+            if (file.size > maxFileSize) {
+                return sendRes(res, 400, false, "Audio file size must not exceed 50MB");
+            }
+        }
+
+        const newKeys = await uploadMultipleFiles({
+            files: newFiles,
+            folder: `dating/chat/media/${id}`,
+        });
+
+        const signUrls = await getPresignedUrls({ keys: newKeys });
+
+        return sendRes(res, 200, true, "Audio uploaded successfully", { signUrls });
+
+    } catch (error) {
+        logger.error({ error: error.message, stack: error.stack }, "Failed to upload media audio");
+        return sendRes(res, 500, false, "Internal server error");
+    }
+};

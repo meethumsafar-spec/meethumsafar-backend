@@ -11,6 +11,7 @@ import { getPresignedUrls, uploadMultipleFiles, deleteMultipleFiles } from "../s
 import { hashPassword, isValidPassword } from "../services/password.js";
 import useLocationService from "../services/location.js";
 import { generateToken } from "../utils/jwt.js";
+import { getProfileCompletion } from "../utils/profileCompletion.js";
 
 const handleGetCount = async (profileId = null) => {
     const empty = { matchCount: 0, superLikeCount: 0, likeCount: 0, notificationCount: 0 };
@@ -65,7 +66,8 @@ export const getProfile = async (req, res) => {
         if (location.status) newLocation = location.data;
         const socket_token = generateToken({ id: user._id, role: "user", purpose: "socket" });
         const count = await handleGetCount(userProfile?._id);
-        return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation, preferences: profilePreferences, count, socket_token });
+        const completionPercentage = getProfileCompletion(updatedProfile);
+        return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation, preferences: profilePreferences, count, socket_token, completionPercentage });
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");

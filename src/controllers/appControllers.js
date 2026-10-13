@@ -20,7 +20,7 @@ const PROFILE_LIMIT = 20;
 const ONLINE_WINDOW = 5 * 60 * 1000;
 const PAGE_SIZE = 10;
 
-export const handleGetProfiles = async (req, res) => {
+export const handleGetProfiles_v2 = async (req, res) => {
   try {
     const { id } = req.user || {};
 
@@ -28,7 +28,6 @@ export const handleGetProfiles = async (req, res) => {
     if (!mongoose.Types.ObjectId.isValid(id)) return sendRes(res, 400, false, "Invalid user ID");
 
     const {
-      gender,
       minAge,
       maxAge,
       distance = DEFAULT_DISTANCE,
@@ -37,6 +36,9 @@ export const handleGetProfiles = async (req, res) => {
       page = 1,
       limit = PROFILE_LIMIT,
     } = req.body || {};
+    // advance filter
+    const { interests, lookingFor, gender, height, profession, reallyInto, drinking, smoking, workout } = req.body.advanced || {};
+    console.log("advance:", req?.body?.advanced);
 
     const userId = new mongoose.Types.ObjectId(id);
 
@@ -83,6 +85,375 @@ export const handleGetProfiles = async (req, res) => {
       if (genders.length) {
         geoQuery.gender = { $in: genders };
       }
+    }
+
+    // Age filter validation & configuration
+    if (minAge !== undefined || maxAge !== undefined) {
+      const minAgeNumber = Number(minAge);
+      const maxAgeNumber = Number(maxAge);
+
+      if (
+        minAge !== undefined &&
+        (!Number.isFinite(minAgeNumber) || minAgeNumber < 18)
+      ) {
+        return sendRes(res, 400, false, "Invalid minimum age");
+      }
+
+      if (
+        maxAge !== undefined &&
+        (!Number.isFinite(maxAgeNumber) || maxAgeNumber < 18)
+      ) {
+        return sendRes(res, 400, false, "Invalid maximum age");
+      }
+
+      if (
+        minAge !== undefined &&
+        maxAge !== undefined &&
+        minAgeNumber > maxAgeNumber
+      ) {
+        return sendRes(res, 400, false, "Minimum age cannot exceed maximum age");
+      }
+
+      const dobQuery = {};
+      const today = new Date();
+
+      if (minAge !== undefined) {
+        const maxDob = new Date(today);
+        maxDob.setFullYear(today.getFullYear() - minAgeNumber);
+        dobQuery.$lte = maxDob;
+      }
+
+      if (maxAge !== undefined) {
+        const minDob = new Date(today);
+        minDob.setFullYear(today.getFullYear() - maxAgeNumber - 1);
+        minDob.setDate(minDob.getDate() + 1);
+        dobQuery.$gte = minDob;
+      }
+
+      geoQuery.dob = dobQuery;
+    }
+
+    const onlineSince = new Date(Date.now() - ONLINE_WINDOW);
+
+    // Build the scalable aggregation pipeline using database-level anti-joins for exclusion
+    const pipeline = [
+      {
+        $geoNear: {
+          near: {
+            type: "Point",
+            coordinates: [longitude, latitude],
+          },
+          key: "location",
+          distanceField: "distance",
+          maxDistance: searchDistance * 1000,
+          spherical: true,
+          query: geoQuery,
+        },
+      },
+      // Scalable Anti-Join Lookup to exclude already interacted or mutually rejected profiles
+      {
+        $lookup: {
+          from: "interactions",
+          let: { targetProfileId: "$_id" },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $or: [
+                    // Exclude profiles the current user has already acted on (like, superlike, reject)
+                    {
+                      $and: [
+                        { $eq: ["$fromUserId", currentProfile._id] },
+                        { $eq: ["$toUserId", "$$targetProfileId"] },
+                      ],
+                    },
+                    // Exclude profiles that rejected the current user (mutual exclusion)
+                    {
+                      $and: [
+                        { $eq: ["$fromUserId", "$$targetProfileId"] },
+                        { $eq: ["$toUserId", currentProfile._id] },
+                        { $eq: ["$type", "reject"] },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+            { $limit: 1 },
+          ],
+          as: "interactionCheck",
+        },
+      },
+      // Filter out candidates that have a matched interaction record
+      {
+        $match: {
+          interactionCheck: { $size: 0 },
+        },
+      },
+      {
+        $lookup: {
+          from: "users",
+          localField: "userId",
+          foreignField: "_id",
+          as: "user",
+        },
+      },
+      {
+        $unwind: "$user",
+      },
+      {
+        $match: {
+          "user.status": "active",
+        },
+      },
+    ];
+
+    // Online filter
+    if (onlyOnline === true || onlyOnline === "true") {
+      pipeline.push({
+        $match: {
+          "user.lastActiveAt": {
+            $gte: onlineSince,
+          },
+        },
+      });
+    }
+
+    // Verified filter
+    if (onlyVerified === true || onlyVerified === "true") {
+      pipeline.push({
+        $match: {
+          $or: [
+            { "user.isPhoneVerified": true },
+            { "user.isEmailVerified": true },
+          ],
+        },
+      });
+    }
+
+    pipeline.push(
+      {
+        $project: {
+          _id: 1,
+          userId: 1,
+          images: 1,
+          fullName: 1,
+          dob: 1,
+          gender: 1,
+          height: 1,
+          location: 1,
+          profession: 1,
+          professionDetails: 1,
+          interests: 1,
+          lookingFor: 1,
+          whatImReallyInto: 1,
+          lifestyle: 1,
+          prompts: 1,
+          distance: 1,
+          isOnline: {
+            $gte: ["$user.lastActiveAt", onlineSince],
+          },
+          isVerified: {
+            $or: [
+              "$user.isPhoneVerified",
+              "$user.isEmailVerified",
+            ],
+          },
+        },
+      },
+      {
+        $skip: skip,
+      },
+      {
+        $limit: pageLimit,
+      }
+    );
+
+    const profiles = await Profile.aggregate(pipeline);
+
+    // Attach signed URLs and format details for each profile
+    const formattedProfiles = await Promise.all(
+      profiles.map(async (profile) => {
+        const images = Array.isArray(profile.images) && profile.images.length > 0
+          ? await getPresignedUrls({ keys: profile.images })
+          : [];
+
+        const distanceVal = Number(profile.distance || 0);
+        const age = profile.dob ? calculateAge(profile.dob) : null;
+
+        return {
+          id: profile._id,
+          userId: profile.userId,
+          fullName: profile.fullName,
+          dob: profile.dob,
+          age,
+          distance: Number(distanceVal.toFixed(1)),
+          display_distance: formatDistance(distanceVal),
+          online: Boolean(profile.isOnline),
+          profileVerified: Boolean(profile.isVerified),
+          interests: profile.interests || [],
+          images,
+        };
+      })
+    );
+
+    return sendRes(res, 200, true, "Profiles fetched successfully", {
+      profiles: formattedProfiles,
+      count: formattedProfiles.length,
+      page: pageNumber,
+      limit: pageLimit,
+      hasMore: formattedProfiles.length === pageLimit,
+      distance: searchDistance,
+      maxDistance: MAX_DISTANCE,
+    });
+  } catch (error) {
+    logger.error(
+      {
+        error: error.message,
+        stack: error.stack,
+      },
+      "Failed to fetch profiles"
+    );
+
+    return sendRes(res, 500, false, "Internal server error");
+  }
+};
+
+const MAX_FILTER_VALUES = 20;
+
+// Filter label -> values stored in profile.lookingFor
+const RELATIONSHIP_GOAL_MAP = {
+  "Long-term": ["Long-term partner", "A serious relationship"],
+  "Short-term": ["Someone to date"],
+  "Casual": ["Something casual"],
+  "Friendship": ["New friends"],
+  "Marriage": ["Marriage"],
+  "Not sure yet": ["Not sure yet"],
+};
+
+// Accepts a string or array and always returns a clean array of unique strings.
+// Dropping non-strings also blocks NoSQL operator injection like { $ne: null }.
+const toStringArray = (value) => {
+  const list = Array.isArray(value)
+    ? value
+    : value !== undefined && value !== null
+      ? [value]
+      : [];
+
+  return [
+    ...new Set(
+      list
+        .filter((item) => typeof item === "string")
+        .map((item) => item.trim())
+        .filter(Boolean)
+    ),
+  ].slice(0, MAX_FILTER_VALUES);
+};
+
+// "Prefer not to say" -> "prefer-not-to-say" (matches how the profile is saved)
+const toSlug = (value) => value.toLowerCase().replace(/\s+/g, "-");
+
+// Builds Mongo conditions from the advanced filters.
+// Values inside one filter are OR ($in). Different filters are AND.
+// Empty or missing filter means "Any" and is skipped.
+const buildAdvancedConditions = (advanced = {}) => {
+  const conditions = [];
+
+  const addIn = (field, values) => {
+    if (values.length) conditions.push({ [field]: { $in: values } });
+  };
+
+  addIn("gender", toStringArray(advanced.gender).map(toSlug));
+  addIn("profession", toStringArray(advanced.profession).map(toSlug));
+  addIn("height", toStringArray(advanced.height));
+  addIn("interests", toStringArray(advanced.interests));
+  addIn("lookingFor", toStringArray(advanced.lookingFor));
+  addIn("whatImReallyInto", toStringArray(advanced.reallyInto));
+  addIn("lifestyle.drinking", toStringArray(advanced.drinking));
+  addIn("lifestyle.smoking", toStringArray(advanced.smoking));
+  addIn("lifestyle.workout", toStringArray(advanced.workout));
+
+  // relationshipGoal is stored in profile.lookingFor under different labels
+  const goalValues = [
+    ...new Set(
+      toStringArray(advanced.relationshipGoal).flatMap(
+        (goal) => RELATIONSHIP_GOAL_MAP[goal] || []
+      )
+    ),
+  ];
+  addIn("lookingFor", goalValues);
+
+  // "languages" is ignored: there is no languages field in the Profile schema.
+
+  return conditions;
+};
+
+export const handleGetProfiles = async (req, res) => {
+  try {
+    const { id } = req.user || {};
+
+    if (!id) return sendRes(res, 401, false, "Authentication required");
+    if (!mongoose.Types.ObjectId.isValid(id)) return sendRes(res, 400, false, "Invalid user ID");
+
+    const {
+      minAge,
+      maxAge,
+      distance = DEFAULT_DISTANCE,
+      onlyOnline = false,
+      onlyVerified = false,
+      page = 1,
+      limit = PROFILE_LIMIT,
+    } = req.body || {};
+
+    // Advanced filters (each value is an array of strings)
+    const advanced =
+      req.body?.advanced && typeof req.body.advanced === "object"
+        ? req.body.advanced
+        : {};
+
+    const userId = new mongoose.Types.ObjectId(id);
+
+    // Parse and validate pagination parameters
+    const pageNumber = Math.max(1, Number(page) || 1);
+    const pageLimit = Math.max(1, Math.min(Number(limit) || PROFILE_LIMIT, 50));
+    const skip = (pageNumber - 1) * pageLimit;
+
+    // Validate distance
+    let searchDistance = Number(distance);
+
+    if (!Number.isFinite(searchDistance)) {
+      searchDistance = DEFAULT_DISTANCE;
+    }
+
+    searchDistance = Math.max(MIN_DISTANCE, Math.min(searchDistance, MAX_DISTANCE));
+
+    // Get current user's profile and location
+    const currentProfile = await Profile.findOne({ userId })
+      .select("location _id")
+      .lean();
+
+    if (!currentProfile?.location?.coordinates?.length) {
+      return sendRes(res, 400, false, "Please update your location first");
+    }
+
+    const excludeProfiles = await getBlockedProfileIds(currentProfile._id);
+
+    const [longitude, latitude] = currentProfile.location.coordinates;
+
+    // Base profile filters for $geoNear stage
+    const geoQuery = {
+      _id: {
+        $ne: currentProfile._id,
+        ...(excludeProfiles?.length ? { $nin: excludeProfiles } : {}),
+      }, // Exclude self
+      status: "active",
+    };
+
+    // Advanced filters
+    const advancedConditions = buildAdvancedConditions(advanced);
+
+    if (advancedConditions.length) {
+      geoQuery.$and = advancedConditions;
     }
 
     // Age filter validation & configuration

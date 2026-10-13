@@ -1,7 +1,7 @@
 import express from "express";
 import userAuth from "../middleware/userAuth.js";
-import { handleSendMessage, handleGetMessages, handleMarkMessagesRead, handleReportMessage, handleGetChatThreads, handleUploadMediaImage, handleEditMessage, handleDeleteMessage } from "../controllers/chatControllers.js";
-import { uploadMultiple } from "../middleware/upload.js";
+import { handleSendMessage, handleGetMessages, handleMarkMessagesRead, handleReportMessage, handleGetChatThreads, handleUploadMediaImage, handleEditMessage, handleDeleteMessage, handleUploadMediaAudio } from "../controllers/chatControllers.js";
+import { uploadMultiple, uploadMultipleAudio, uploadSingle, uploadSingleAudio } from "../middleware/upload.js";
 
 const router = express.Router();
 
@@ -9,6 +9,7 @@ const router = express.Router();
 router.post("/threads", userAuth, handleGetChatThreads);
 router.post("/message", userAuth, handleSendMessage);
 router.post("/media", userAuth, uploadMultiple("images", 2), handleUploadMediaImage);
+router.post("/media/audio", userAuth, uploadMultipleAudio("audio", 2), handleUploadMediaAudio);
 router.get("/:threadId/messages", userAuth, handleGetMessages);
 router.patch("/:threadId/read", userAuth, handleMarkMessagesRead);
 router.post("/:threadId/messages/:messageId/report", userAuth, handleReportMessage);

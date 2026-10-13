@@ -19,6 +19,7 @@ import matchRoutes from "./routes/matchRoutes.js";
 import blockProfileRoutes from "./routes/blockRoutes.js";
 import premiumRoutes from "./routes/premiumRoutes.js";
 import razorpayRoutes from "./routes/razorpayRoutes.js";
+import referralRoutes from "./routes/referralRoutes.js";
 import { handleRzWebhook } from "./controllers/razorpayController.js";
 
 const app = express();
@@ -154,6 +155,7 @@ app.use(`${basePath}/notifications`, notificationRoutes);
 app.use(`${basePath}/profile-block`, blockProfileRoutes);
 app.use(`${basePath}/premium`, premiumRoutes);
 app.use(`${basePath}/rz`, razorpayRoutes);
+app.use(`${basePath}/referral`, referralRoutes);
 
 
 /*
