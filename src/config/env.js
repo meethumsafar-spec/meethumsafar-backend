@@ -48,9 +48,6 @@ const env = {
     ACCOUNT_SID: process.env.TWILIO_ACCOUNT_SID,
     AUTH_TOKEN: process.env.TWILIO_AUTH_TOKEN,
     PHONE_NUMBER: process.env.TWILIO_PHONE_NUMBER,
-
-    API_KEY: process.env.TWILIO_API_KEY,
-    API_SECRET: process.env.TWILIO_API_SECRET,
   },
 
   RZ_PAY: {
