@@ -1,5 +1,7 @@
 import express from "express";
 import cors from "cors";
+import fs from "fs";
+import path from "path";
 import morgan from "morgan";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
@@ -21,6 +23,8 @@ import premiumRoutes from "./routes/premiumRoutes.js";
 import razorpayRoutes from "./routes/razorpayRoutes.js";
 import referralRoutes from "./routes/referralRoutes.js";
 import { handleRzWebhook } from "./controllers/razorpayController.js";
+import { isReactRoute } from "./utils/reactPublicRoutes.js";
+import { fileURLToPath } from "url";
 
 const app = express();
 
@@ -142,6 +146,9 @@ app.get("/health", (req, res) => {
 // import authRoutes from "./routes/auth.routes.js";
 // app.use("/api/v1/auth", authRoutes);
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 const basePath = "/api/v1";
 
 app.use(`${basePath}/auth`, userRoutes);
@@ -156,6 +163,25 @@ app.use(`${basePath}/profile-block`, blockProfileRoutes);
 app.use(`${basePath}/premium`, premiumRoutes);
 app.use(`${basePath}/rz`, razorpayRoutes);
 app.use(`${basePath}/referral`, referralRoutes);
+
+// React build folder
+const reactBuildPath = path.join(__dirname, "react-app");
+
+// Serve React frontend only if the build folder exists
+if (fs.existsSync(reactBuildPath)) {
+    app.use(express.static(reactBuildPath));
+
+    // React Router fallback
+    app.get(/.*/, (req, res) => {
+        if (!isReactRoute(req.path)) {
+            return res.status(404).sendFile(path.join(reactBuildPath, "index.html"));
+        }
+
+        return res.status(200).sendFile(path.join(reactBuildPath, "index.html"));
+    });
+} else {
+    console.log("Frontend not available: React build folder does not exist.");
+}
 
 
 /*
