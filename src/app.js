@@ -122,15 +122,18 @@ app.use(cookieParser());
 |--------------------------------------------------------------------------
 */
 
-app.get("/", (req, res) => {
+// app.get("/", (req, res) => {
+//   return sendRes(res, 200, true, "LoveDating API is running", {
+//     version: "1.0.0",
+//     env: env.NODE_ENV,
+//   });
+// });
+
+app.get("/health", (req, res) => {
   return sendRes(res, 200, true, "LoveDating API is running", {
     version: "1.0.0",
     env: env.NODE_ENV,
   });
-});
-
-app.get("/health", (req, res) => {
- return sendRes(res, 200, true, "LoveDating API is running");
 });
 
 /*
@@ -169,18 +172,18 @@ const reactBuildPath = path.join(__dirname, "react-app");
 
 // Serve React frontend only if the build folder exists
 if (fs.existsSync(reactBuildPath)) {
-    app.use(express.static(reactBuildPath));
+  app.use(express.static(reactBuildPath));
 
-    // React Router fallback
-    app.get(/.*/, (req, res) => {
-        if (!isReactRoute(req.path)) {
-            return res.status(404).sendFile(path.join(reactBuildPath, "index.html"));
-        }
+  // React Router fallback
+  app.get(/.*/, (req, res) => {
+    if (!isReactRoute(req.path)) {
+      return res.status(404).sendFile(path.join(reactBuildPath, "index.html"));
+    }
 
-        return res.status(200).sendFile(path.join(reactBuildPath, "index.html"));
-    });
+    return res.status(200).sendFile(path.join(reactBuildPath, "index.html"));
+  });
 } else {
-    console.log("Frontend not available: React build folder does not exist.");
+  console.log("Frontend not available: React build folder does not exist.");
 }
 
 
