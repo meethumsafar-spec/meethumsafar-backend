@@ -55,14 +55,14 @@ export const PREMIUM_CONFIG = {
     premiumFilters: true,
   },
   boostPlans: [
-    {
-      planId: "boost_30_minutes",
-      name: "30 Minutes",
-      durationMinutes: 30,
-      price: null,
-      currency: "INR",
-      active: true,
-    },
+    // {
+    //   planId: "boost_30_minutes",
+    //   name: "30 Minutes",
+    //   durationMinutes: 30,
+    //   price: null,
+    //   currency: "INR",
+    //   active: true,
+    // },
     {
       planId: "boost_1_hour",
       name: "1 Hour",

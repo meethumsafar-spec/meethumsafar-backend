@@ -10,10 +10,10 @@ import { fulfillPaidOrder } from "../services/fulfillmentService.js";
 
 export const purchasePlans = {
   boost: {
-    BOOST_30M: { amount: 4900, durationMinutes: 30 },
-    BOOST_60M: { amount: 7900, durationMinutes: 60 },
-    BOOST_180M: { amount: 14900, durationMinutes: 180 },
-    BOOST_1440M: { amount: 29900, durationMinutes: 1440 },
+    // BOOST_30M: { amount: 4900, durationMinutes: 30 },
+    BOOST_60M: { amount: 4900, durationMinutes: 60 },
+    BOOST_180M: { amount: 9900, durationMinutes: 180 },
+    BOOST_1440M: { amount: 19900, durationMinutes: 1440 },
   },
   premium: {
     PRO_1M: { amount: 49900, durationDays: 30 },
