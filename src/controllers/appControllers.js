@@ -12,6 +12,7 @@ import { sendSms } from "../services/twilioService.js";
 import { calculateAge, formatDistance } from "../utils/helper.js";
 import { getPresignedUrl, getPresignedUrls } from "../services/s3_Service.js";
 import { getBlockedProfileIds } from "../utils/blockHelper.js";
+import env from "../config/env.js";
 
 const MIN_DISTANCE = 0.1;
 const MAX_DISTANCE = 100;
@@ -66,6 +67,18 @@ export const handleGetProfiles_v2 = async (req, res) => {
     }
 
     const excludeProfiles = await getBlockedProfileIds(currentProfile._id);
+    // Client-seen profile IDs allow authenticated Discover to continue where
+    // the client left off after guest browsing or an app restart.
+    const requestedExclusions = req.body?.excludeProfileIds;
+    if (requestedExclusions !== undefined && (!Array.isArray(requestedExclusions)
+      || requestedExclusions.length > 200
+      || requestedExclusions.some((profileId) => !mongoose.Types.ObjectId.isValid(profileId)))) {
+      return sendRes(res, 400, false, "excludeProfileIds must contain at most 200 valid profile IDs");
+    }
+    const clientExcludedProfiles = (requestedExclusions || []).map((profileId) => new mongoose.Types.ObjectId(profileId));
+    const allExcludedProfiles = [...new Map(
+      [...excludeProfiles, ...clientExcludedProfiles].map((profileId) => [String(profileId), profileId]),
+    ).values()];
 
     const [longitude, latitude] = currentProfile.location.coordinates;
 
@@ -73,7 +86,9 @@ export const handleGetProfiles_v2 = async (req, res) => {
     const geoQuery = {
       _id: { 
         $ne: currentProfile._id,
-        ...(excludeProfiles?.length ? { $nin: excludeProfiles } : {}),
+        // [DEPRECATED] The original discovery filter excluded only blocked profiles.
+        // ...(excludeProfiles?.length ? { $nin: excludeProfiles } : {}),
+        ...(allExcludedProfiles.length ? { $nin: allExcludedProfiles } : {}),
       }, // Exclude self
       status: "active",
     };
@@ -437,6 +452,18 @@ export const handleGetProfiles = async (req, res) => {
     }
 
     const excludeProfiles = await getBlockedProfileIds(currentProfile._id);
+    // Client-seen profile IDs let Discover skip profiles already shown during
+    // guest browsing and after an app restart.
+    const requestedExclusions = req.body?.excludeProfileIds;
+    if (requestedExclusions !== undefined && (!Array.isArray(requestedExclusions)
+      || requestedExclusions.length > 200
+      || requestedExclusions.some((profileId) => !mongoose.Types.ObjectId.isValid(profileId)))) {
+      return sendRes(res, 400, false, "excludeProfileIds must contain at most 200 valid profile IDs");
+    }
+    const clientExcludedProfiles = (requestedExclusions || []).map((profileId) => new mongoose.Types.ObjectId(profileId));
+    const allExcludedProfiles = [...new Map(
+      [...excludeProfiles, ...clientExcludedProfiles].map((profileId) => [String(profileId), profileId]),
+    ).values()];
 
     const [longitude, latitude] = currentProfile.location.coordinates;
 
@@ -444,7 +471,9 @@ export const handleGetProfiles = async (req, res) => {
     const geoQuery = {
       _id: {
         $ne: currentProfile._id,
-        ...(excludeProfiles?.length ? { $nin: excludeProfiles } : {}),
+        // [DEPRECATED] The original discovery filter excluded only blocked profiles.
+        // ...(excludeProfiles?.length ? { $nin: excludeProfiles } : {}),
+        ...(allExcludedProfiles.length ? { $nin: allExcludedProfiles } : {}),
       }, // Exclude self
       status: "active",
     };
@@ -1125,11 +1154,11 @@ export const handleNearbyProfiles = async (req, res) => {
       Preferences.findOne({ userId }).lean(),
     ]);
 
-    const excludeProfiles = await getBlockedProfileIds(profile._id);
-
     if (!profile?.location?.coordinates?.length) {
       return sendRes(res, 400, false, "Your location is not available");
     }
+
+    const excludeProfiles = await getBlockedProfileIds(profile._id);
 
     if (preferences?.showMeOnDiscovery === false) {
       return sendRes(res, 200, true, "Nearby profiles fetched successfully", {
@@ -1166,39 +1195,9 @@ export const handleNearbyProfiles = async (req, res) => {
       return sendRes(res, 400, false, "Invalid discovery preferences");
     }
 
-    // Fetch all interactions involving the current profile's ID to filter out swiped/rejected profiles
-    const interactions = await Interaction.find({
-      $or: [
-        { fromUserId: profile._id },
-        { toUserId: profile._id },
-      ],
-    }).lean();
-
-    const excludedProfileIds = new Set();
-    excludedProfileIds.add(profile._id.toString());
-
-    excludeProfiles.forEach((id) => excludedProfileIds.add(id.toString()));
-
-    interactions.forEach((item) => {
-      const isSender = item.fromUserId.toString() === profile._id.toString();
-      const isReceiver = item.toUserId.toString() === profile._id.toString();
-
-      if (isSender) {
-        // Current user already acted on this profile (liked, superliked, or rejected) -> Exclude
-        excludedProfileIds.add(item.toUserId.toString());
-      } else if (isReceiver) {
-        // Another profile acted on current user
-        if (item.type === "reject") {
-          // If they rejected the current user, exclude them
-          excludedProfileIds.add(item.fromUserId.toString());
-        }
-        // If type is 'like' or 'superlike', do NOT exclude so the user can see them and match!
-      }
-    });
-
-    const excludedIdsArray = Array.from(excludedProfileIds).map(
-      (id) => new mongoose.Types.ObjectId(id)
-    );
+    // Keep the candidate exclusion in MongoDB. Loading a user's complete
+    // interaction history into Node makes discovery cost grow without bound.
+    const excludedIdsArray = [profile._id, ...excludeProfiles];
 
     let decodedCursor = null;
 
@@ -1242,6 +1241,39 @@ export const handleNearbyProfiles = async (req, res) => {
           },
         },
       },
+      {
+        $lookup: {
+          from: Interaction.collection.name,
+          let: { currentProfileId: profile._id, candidateProfileId: "$_id" },
+          pipeline: [
+            {
+              $match: {
+                $expr: {
+                  $or: [
+                    {
+                      $and: [
+                        { $eq: ["$fromUserId", "$$currentProfileId"] },
+                        { $eq: ["$toUserId", "$$candidateProfileId"] },
+                      ],
+                    },
+                    {
+                      $and: [
+                        { $eq: ["$fromUserId", "$$candidateProfileId"] },
+                        { $eq: ["$toUserId", "$$currentProfileId"] },
+                        { $eq: ["$type", "reject"] },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: "interactionCheck",
+        },
+      },
+      { $match: { interactionCheck: { $size: 0 } } },
       {
         $addFields: {
           age: {
@@ -2126,17 +2158,15 @@ export const getLocationByGeo = async (req, res) => {
 };
 
 export const messageServiceHealth = async (req, res) => {
-  try {
-    const { phone } = req.query || {};
-
-    if (!phone) return sendRes(res, 400, false, "Phone number is required");
-
-    const serviceRes = await sendSms({ to: phone, body: "Your LoveDating service is healthy" });
-
-    return sendRes(res, 200, true, "Message service is healthy", serviceRes);
-
-  } catch (error) {
-    logger.error(error);
-    return sendRes(res, 500, false, "Internal server error");
-  }
+  // A public health probe must never send a billable SMS to a caller-selected
+  // phone number. Report configuration readiness without provider side effects.
+  const configured = Boolean(
+    env.TWILIO.ACCOUNT_SID && env.TWILIO.AUTH_TOKEN && env.TWILIO.PHONE_NUMBER,
+  );
+  return sendRes(
+    res,
+    configured ? 200 : 503,
+    configured,
+    configured ? "SMS provider configuration is present" : "SMS provider is not configured",
+  );
 };

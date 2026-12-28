@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import Profile from "../models/profileSchema.js";
 import Notification, { NotificationTypes } from "../models/Notification.js";
 import sendRes from "../utils/sendRes.js";
@@ -29,14 +30,38 @@ export const handleGetNotifications = async (req, res) => {
         if (!profileId) return sendRes(res, 404, false, "Profile not found for this user");
 
         const { cursor, limit = 20 } = req.query;
-        const parsedLimit = parseInt(limit, 10) || 20;
+        const requestedLimit = Number.parseInt(limit, 10);
+        const parsedLimit = Number.isFinite(requestedLimit)
+            ? Math.min(Math.max(requestedLimit, 1), 100)
+            : 20;
 
         // Build query filter using the Profile ID
         const query = { recipient: profileId };
 
-        // If a cursor is provided, fetch notifications older than the cursor item (based on createdAt)
+        // New cursors include the ObjectId tie-breaker; ISO timestamps remain
+        // accepted for clients using the earlier timestamp-only contract.
         if (cursor) {
-            query.createdAt = { $lt: new Date(cursor) };
+            let cursorDate;
+            let cursorId = null;
+            try {
+                const decoded = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+                if (decoded?.createdAt && mongoose.Types.ObjectId.isValid(decoded.id)) {
+                    cursorDate = new Date(decoded.createdAt);
+                    cursorId = new mongoose.Types.ObjectId(decoded.id);
+                }
+            } catch {
+                // Fall back to legacy ISO timestamp cursors.
+            }
+            if (!cursorDate) cursorDate = new Date(cursor);
+            if (!Number.isFinite(cursorDate.getTime())) {
+                return sendRes(res, 400, false, "Invalid cursor");
+            }
+            query.$or = cursorId
+                ? [
+                    { createdAt: { $lt: cursorDate } },
+                    { createdAt: cursorDate, _id: { $lt: cursorId } },
+                ]
+                : [{ createdAt: { $lt: cursorDate } }];
         }
 
         // Fetch limit + 1 items to check if there are more pages
@@ -55,7 +80,11 @@ export const handleGetNotifications = async (req, res) => {
         }
 
         if (notifications.length > 0) {
-            nextCursor = notifications[notifications.length - 1].createdAt;
+            const last = notifications[notifications.length - 1];
+            nextCursor = Buffer.from(JSON.stringify({
+                createdAt: last.createdAt,
+                id: last._id.toString(),
+            })).toString("base64url");
         }
 
         // Process each notification to extract avatar and relative time
@@ -114,7 +143,7 @@ export const handleMarkAsReadById = async (req, res) => {
         const notification = await Notification.findOneAndUpdate(
             { _id: id, recipient: profileId },
             { isRead: true },
-            { new: true }
+            { returnDocument: "after" }
         );
 
         if (!notification) {

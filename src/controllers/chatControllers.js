@@ -1,10 +1,14 @@
+import mongoose from "mongoose";
 import Chat from "../models/Chat.js";
+import ChatMessage from "../models/ChatMessage.js";
 import ChatThread from "../models/chatThread.js";
+import Match from "../models/Match.js";
 import Profile from "../models/profileSchema.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
 import { getPresignedUrl, getPresignedUrls, uploadMultipleFiles } from "../services/s3_Service.js";
 import { sendChatNotification, sendEditMessageEvent } from "../sockets/sendChatNotification.js";
+import { enqueueOutboxEvent } from "../services/outbox.js";
 
 // Get authenticated user's profile
 const getMyProfile = async (userId) => {
@@ -72,6 +76,8 @@ export const handleGetChatThreads = async (req, res) => {
                     participants: 1,
                     status: 1,
                     updatedAt: 1,
+                    lastMessage: 1,
+                    lastMessageAt: 1,
                     matchId: {
                         _id: "$match._id",
                         status: "$match.status",
@@ -87,63 +93,40 @@ export const handleGetChatThreads = async (req, res) => {
             ? threads[threads.length - 1]?._id || null
             : null;
 
-        const formattedThreads = await Promise.all(
-            threads.map(async (thread) => {
-                const opponent = thread.participants.find(
-                    (participantId) =>
-                        participantId.toString() !== profile._id.toString()
-                );
+        // Batch related profile/chat reads so query count stays constant per page.
+        const opponentIds = threads
+            .map((thread) => thread.participants.find((participantId) =>
+                participantId.toString() !== profile._id.toString()))
+            .filter(Boolean);
+        const opponentProfiles = await Profile.find({ _id: { $in: opponentIds } })
+                .select("_id userId fullName images profileVerified")
+                .lean();
+        const profileById = new Map(opponentProfiles.map((item) => [String(item._id), item]));
 
-                if (!opponent) {
-                    return {
-                        _id: thread._id,
-                        status: thread.status,
-                        updatedAt: thread.updatedAt,
-                        user: null,
-                        lastMessage: null,
-                        lastMessageAt: null,
-                    };
-                }
+        const formattedThreads = await Promise.all(threads.map(async (thread) => {
+            const opponent = thread.participants.find((participantId) =>
+                participantId.toString() !== profile._id.toString());
+            const opponentProfile = opponent && profileById.get(String(opponent));
+            const avatar = opponentProfile?.images?.[0]
+                ? await getPresignedUrl({ key: opponentProfile.images[0] })
+                : null;
 
-                const opponentProfile = await Profile.findById(opponent)
-                    .select("_id userId fullName images profileVerified")
-                    .lean();
-
-                if (!opponentProfile) {
-                    return {
-                        _id: thread._id,
-                        status: thread.status,
-                        updatedAt: thread.updatedAt,
-                        user: null,
-                        lastMessage: null,
-                        lastMessageAt: null,
-                    };
-                }
-
-                const [avatar, latestChat] = await Promise.all([
-                    opponentProfile.images?.[0]
-                        ? getPresignedUrl({ key: opponentProfile.images[0] })
-                        : null,
-                    getChatByThreadId(thread._id.toString()),
-                ]);
-
-                return {
-                    _id: thread._id,
-                    status: thread.status,
-                    updatedAt: thread.updatedAt,
-                    matchId: thread.matchId,
-                    user: {
-                        _id: opponentProfile._id,
-                        userId: opponentProfile.userId,
-                        fullName: opponentProfile.fullName,
-                        profileVerified: opponentProfile.profileVerified,
-                        avatar,
-                    },
-                    lastMessage: latestChat?.lastMessage || null,
-                    lastMessageAt: latestChat?.lastMessageAt || null,
-                };
-            })
-        );
+            return {
+                _id: thread._id,
+                status: thread.status,
+                updatedAt: thread.updatedAt,
+                matchId: thread.matchId,
+                user: opponentProfile ? {
+                    _id: opponentProfile._id,
+                    userId: opponentProfile.userId,
+                    fullName: opponentProfile.fullName,
+                    profileVerified: opponentProfile.profileVerified,
+                    avatar,
+                } : null,
+                lastMessage: thread.lastMessage || null,
+                lastMessageAt: thread.lastMessageAt || null,
+            };
+        }));
 
         return sendRes(res, 200, true, "Chat threads fetched successfully", {
             threads: formattedThreads,
@@ -168,28 +151,29 @@ export const handleSendMessage = async (req, res) => {
         if (!threadId) return sendRes(res, 400, false, "Thread ID is required");
         if (!message && !mediaUrl) return sendRes(res, 400, false, "Message or media is required");
         if (!["text", "image", "video", "audio", "file"].includes(type)) return sendRes(res, 400, false, "Invalid message type");
+        if (type === "text" && (typeof message !== "string" || !message.trim() || message.length > 5000)) {
+            return sendRes(res, 400, false, "Text message must contain 1 to 5000 characters");
+        }
 
         const profile = await getMyProfile(id);
 
         if (!profile) return sendRes(res, 404, false, "Profile not found");
+        if (mediaUrl && (typeof mediaUrl !== "string" || !mediaUrl.startsWith(`dating/chat/media/${id}/`))) {
+            return sendRes(res, 400, false, "Invalid chat media key");
+        }
 
-        const thread = await ChatThread.findById(threadId).select("_id participants status");
+        const thread = await ChatThread.findById(threadId).select("_id matchId participants status");
 
         if (!thread) return sendRes(res, 404, false, "Chat thread not found");
         if (!isThreadParticipant(thread, profile._id)) return sendRes(res, 403, false, "You are not a participant of this chat");
         if (thread.status !== "active") return sendRes(res, 400, false, "This chat is not active");
-
-        let chat = await Chat.findOne({ threadId });
-
-        if (!chat) {
-            chat = await Chat.create({
-                threadId,
-                messages: [],
-                status: "active",
-            });
-        }
+        // Match state is authoritative too; a stale active thread must not
+        // restore messaging after an unmatch.
+        const activeMatch = await Match.exists({ _id: thread.matchId, status: "active" });
+        if (!activeMatch) return sendRes(res, 400, false, "This chat is not active");
 
         const newMessage = {
+            threadId,
             senderProfileId: profile._id,
             message: message || null,
             type,
@@ -197,25 +181,45 @@ export const handleSendMessage = async (req, res) => {
             isRead: false,
         };
 
-        chat.messages.push(newMessage);
+        // Messages live in their own indexed collection; Chat remains a small
+        // per-thread summary. This removes document growth and first-send races.
+        const createdMessage = await ChatMessage.create(newMessage);
+        const preview = type === "text" ? message : `Sent ${type}`;
+        const summaryUpdated = await ChatThread.updateOne(
+            { _id: threadId, status: "active" },
+            [{ $set: {
+                lastMessage: {
+                    $cond: [
+                        { $gte: [createdMessage.createdAt, { $ifNull: ["$lastMessageAt", createdMessage.createdAt] }] },
+                        preview,
+                        "$lastMessage",
+                    ],
+                },
+                lastMessageAt: {
+                    $max: [{ $ifNull: ["$lastMessageAt", createdMessage.createdAt] }, createdMessage.createdAt],
+                },
+            } }],
+        );
+        if (!summaryUpdated.matchedCount) {
+            await ChatMessage.deleteOne({ _id: createdMessage._id });
+            return sendRes(res, 409, false, "Chat state changed. Please retry.");
+        }
 
-        chat.lastMessage = type === "text" ? message : `Sent ${type}`;
-        chat.lastMessageAt = new Date();
+        let signUrl = null;
+        if (createdMessage.mediaUrl) {
+            try {
+                signUrl = await getPresignedUrl({ key: createdMessage.mediaUrl });
+            } catch (error) {
+                logger.error({ error: error.message }, "Failed to sign message media URL");
+            }
+        }
 
-        await chat.save();
-
-        const createdMessage = chat.messages[chat.messages.length - 1];
-
-        const signUrl = createdMessage.mediaUrl ? await getPresignedUrl({ key: createdMessage.mediaUrl }) : null;
-
-        setImmediate(async () => {
-            await sendChatNotification({
-                req,
-                userId: thread.participants.find((participantId) => participantId.toString() !== profile._id.toString()),
-                chatThreadId: threadId,
-                message: {...createdMessage?.toObject(), mediaUrl: signUrl},
-            })
-        },0);
+        await enqueueOutboxEvent("chat.new", {
+            senderProfileId: profile._id,
+            recipientProfileId: thread.participants.find((participantId) => participantId.toString() !== profile._id.toString()),
+            chatThreadId: threadId,
+            message: {...createdMessage?.toObject(), mediaUrl: signUrl},
+        });
 
         return sendRes(res, 201, true, "Message sent successfully", {
             message: createdMessage,
@@ -247,15 +251,8 @@ export const handleEditMessage = async (req, res) => {
         if (!isThreadParticipant(thread, profile._id)) return sendRes(res, 403, false, "You are not a participant of this chat");
         if (thread.status !== "active") return sendRes(res, 400, false, "This chat is not active");
 
-        const chat = await Chat.findOne({ threadId });
-
-        if (!chat) return sendRes(res, 404, false, "Chat not found");
-
-        const messageIndex = chat.messages.findIndex((msg) => msg._id.toString() === messageId);
-
-        if (messageIndex === -1) return sendRes(res, 404, false, "Message not found");
-
-        const targetMessage = chat.messages[messageIndex];
+        const targetMessage = await ChatMessage.findOne({ threadId, _id: messageId });
+        if (!targetMessage) return sendRes(res, 404, false, "Message not found");
 
         // Ensure only the sender can edit
         if (targetMessage.senderProfileId.toString() !== profile._id.toString()) {
@@ -272,14 +269,12 @@ export const handleEditMessage = async (req, res) => {
         
         await chat.save();
 
-        setImmediate(async () => {
-           await sendEditMessageEvent({
-               req,
-               userId: thread.participants.find((participantId) => participantId.toString() !== profile._id.toString()),
-               chatThreadId: threadId,
-               message: {...targetMessage?.toObject()},
-           }); 
-        },0)
+        await enqueueOutboxEvent("chat.edit", {
+            senderProfileId: profile._id,
+            recipientProfileId: thread.participants.find((participantId) => participantId.toString() !== profile._id.toString()),
+            chatThreadId: threadId,
+            message: {...targetMessage?.toObject()},
+        });
 
         return sendRes(res, 200, true, "Message edited successfully");
 
@@ -312,15 +307,8 @@ export const handleDeleteMessage = async (req, res) => {
             return sendRes(res, 400, false, "This chat is not active");
         }
 
-        const chat = await Chat.findOne({ threadId });
-
-        if (!chat) return sendRes(res, 404, false, "Chat not found");
-
-        const messageIndex = chat.messages.findIndex((msg) => msg._id.toString() === messageId);
-
-        if (messageIndex === -1) return sendRes(res, 404, false, "Message not found");
-
-        const targetMessage = chat.messages[messageIndex];
+        const targetMessage = await ChatMessage.findOne({ threadId, _id: messageId });
+        if (!targetMessage) return sendRes(res, 404, false, "Message not found");
 
         // Ensure only the sender can delete the message
         if (targetMessage.senderProfileId.toString() !== profile._id.toString()) {
@@ -340,14 +328,12 @@ export const handleDeleteMessage = async (req, res) => {
 
         await chat.save();
 
-        setImmediate(async () => {
-           await sendEditMessageEvent({
-               req,
-               userId: thread.participants.find((participantId) => participantId.toString() !== profile._id.toString()),
-               chatThreadId: threadId,
-               message: {...targetMessage?.toObject()},
-           }); 
-        },0)
+        await enqueueOutboxEvent("chat.edit", {
+            senderProfileId: profile._id,
+            recipientProfileId: thread.participants.find((participantId) => participantId.toString() !== profile._id.toString()),
+            chatThreadId: threadId,
+            message: {...targetMessage?.toObject()},
+        });
 
         return sendRes(res, 200, true, "Message deleted successfully");
 
@@ -382,43 +368,39 @@ export const handleGetMessages = async (req, res) => {
             return sendRes(res, 403, false, "You are not a participant of this chat");
         }
 
-        const chat = await Chat.findOne({ threadId })
-            .select("messages lastMessage lastMessageAt")
-            .lean();
-
-        if (!chat) {
-            return sendRes(res, 200, true, "Messages fetched successfully", {
-                messages: [],
-                nextCursor: null,
-                hasMore: false,
-                lastMessage: null,
-                lastMessageAt: null,
-            });
-        }
-
-        let messages = chat.messages || [];
-
+        let cursorDate = null;
+        let cursorId = null;
         if (cursor) {
-            const cursorDate = new Date(cursor);
-
-            if (Number.isNaN(cursorDate.getTime())) {
+            try {
+                const decoded = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+                if (decoded?.createdAt && mongoose.Types.ObjectId.isValid(decoded.id)) {
+                    cursorDate = new Date(decoded.createdAt);
+                    cursorId = new mongoose.Types.ObjectId(decoded.id);
+                }
+            } catch {
+                // Backward compatibility: older clients send an ISO timestamp.
+            }
+            if (!cursorDate) cursorDate = new Date(cursor);
+            if (!Number.isFinite(cursorDate.getTime())) {
                 return sendRes(res, 400, false, "Invalid cursor");
             }
-
-            messages = messages.filter(
-                (message) => new Date(message.createdAt) < cursorDate
-            );
         }
-
-        const hasMore = messages.length > parsedLimit;
-
-        const selectedMessages = hasMore
-            ? messages.slice(-parsedLimit)
-            : messages;
-
-        const orderedMessages = [...selectedMessages].sort(
-            (a, b) => new Date(a.createdAt) - new Date(b.createdAt)
-        );
+        const messageQuery = { threadId };
+        if (cursorDate) {
+            messageQuery.$or = cursorId
+                ? [
+                    { createdAt: { $lt: cursorDate } },
+                    { createdAt: cursorDate, _id: { $lt: cursorId } },
+                ]
+                : [{ createdAt: { $lt: cursorDate } }];
+        }
+        const [descendingMessages, chat] = await Promise.all([
+            ChatMessage.find(messageQuery).sort({ createdAt: -1, _id: -1 }).limit(parsedLimit + 1).lean(),
+            Chat.findOne({ threadId }).select("lastMessage lastMessageAt").lean(),
+        ]);
+        const hasMore = descendingMessages.length > parsedLimit;
+        const pageMessages = hasMore ? descendingMessages.slice(0, parsedLimit) : descendingMessages;
+        const orderedMessages = pageMessages.reverse();
 
         // Process messages (handle deleted messages & sign active media URLs)
         const processedMessages = await Promise.all(
@@ -444,16 +426,17 @@ export const handleGetMessages = async (req, res) => {
             })
         );
 
-        const nextCursor = hasMore && processedMessages.length
-            ? processedMessages[0].createdAt
+        const oldest = descendingMessages.length > parsedLimit ? descendingMessages[parsedLimit - 1] : null;
+        const nextCursor = hasMore && oldest
+            ? Buffer.from(JSON.stringify({ createdAt: oldest.createdAt, id: oldest._id.toString() })).toString("base64url")
             : null;
 
         return sendRes(res, 200, true, "Messages fetched successfully", {
             messages: processedMessages,
             nextCursor,
             hasMore,
-            lastMessage: chat.lastMessage,
-            lastMessageAt: chat.lastMessageAt,
+            lastMessage: chat?.lastMessage || null,
+            lastMessageAt: chat?.lastMessageAt || null,
         });
     } catch (error) {
         logger.error(
@@ -483,20 +466,11 @@ export const handleMarkMessagesRead = async (req, res) => {
         if (!thread) return sendRes(res, 404, false, "Chat thread not found");
         if (!isThreadParticipant(thread, profile._id)) return sendRes(res, 403, false, "You are not a participant of this chat");
 
-        const chat = await Chat.findOne({ threadId });
-
-        if (!chat) return sendRes(res, 404, false, "Chat not found");
-
         const readAt = new Date();
-
-        chat.messages.forEach((item) => {
-            if (item.senderProfileId.toString() !== profile._id.toString() && !item.isRead) {
-                item.isRead = true;
-                item.readAt = readAt;
-            }
-        });
-
-        await chat.save();
+        await ChatMessage.updateMany(
+            { threadId, senderProfileId: { $ne: profile._id }, isRead: false },
+            { $set: { isRead: true, readAt } },
+        );
 
         return sendRes(res, 200, true, "Messages marked as read");
     } catch (error) {
@@ -527,11 +501,7 @@ export const handleReportMessage = async (req, res) => {
         if (!thread) return sendRes(res, 404, false, "Chat thread not found");
         if (!isThreadParticipant(thread, profile._id)) return sendRes(res, 403, false, "You are not a participant of this chat");
 
-        const chat = await Chat.findOne({ threadId });
-
-        if (!chat) return sendRes(res, 404, false, "Chat not found");
-
-        const message = chat.messages.id(messageId);
+        const message = await ChatMessage.findOne({ threadId, _id: messageId });
 
         if (!message) return sendRes(res, 404, false, "Message not found");
 
@@ -549,7 +519,7 @@ export const handleReportMessage = async (req, res) => {
             description: description.trim(),
         });
 
-        await chat.save();
+        await message.save();
 
         const report = message.reports[message.reports.length - 1];
 
@@ -575,9 +545,9 @@ export const handleUploadMediaImage = async (req, res) => {
         // Max 1-2 images can be uploaded
         if (newFiles.length > 2) return sendRes(res, 400, false, "Maximum 2 images can be uploaded");
 
-        // Allowed formats and size limit (20MB in bytes)
+        // The upload middleware caps each buffered image at 5 MiB.
         const allowedMimeTypes = ['image/jpeg', 'image/jpg', 'image/png'];
-        const maxFileSize = 20 * 1024 * 1024; // 20MB
+        const maxFileSize = 5 * 1024 * 1024;
 
         for (const file of newFiles) {
             if (!allowedMimeTypes.includes(file.mimetype)) {
@@ -614,7 +584,7 @@ export const handleUploadMediaAudio = async (req, res) => {
         // Max 1 audio file can be uploaded at a time (adjust limit if needed)
         if (newFiles.length > 1) return sendRes(res, 400, false, "Maximum 1 audio file can be uploaded");
 
-        // Allowed audio formats and size limit (e.g., 50MB in bytes)
+        // The upload middleware caps each buffered audio file at 10 MiB.
         const allowedMimeTypes = [
             'audio/mpeg',     // .mp3
             'audio/mp4',      // .m4a
@@ -624,7 +594,7 @@ export const handleUploadMediaAudio = async (req, res) => {
             'audio/webm',     // .webm
             'audio/x-m4a'     // alternative m4a
         ];
-        const maxFileSize = 50 * 1024 * 1024; // 50MB
+        const maxFileSize = 10 * 1024 * 1024;
 
         for (const file of newFiles) {
             if (!allowedMimeTypes.includes(file.mimetype)) {

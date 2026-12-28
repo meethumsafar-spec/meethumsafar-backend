@@ -1,6 +1,11 @@
 import sendRes from "../utils/sendRes.js";
 import User from "../models/User.js";
-import { generateOtp, verifyOtp } from "../utils/otp.js";
+// Fix E1: retain deleted phone ownership metadata outside the active users collection.
+import DeletedPhone from "../models/DeletedPhone.js";
+// [DEPRECATED A7] TTL constants were considered for call-site replacement, but existing generateOtp arguments remain unchanged.
+/* import { generateOtp, verifyOtp, hashOtp, REGISTRATION_OTP_MINUTES, LOGIN_OTP_MINUTES, FORGOT_OTP_MINUTES } from "../utils/otp.js"; */
+// Fix A1/A7: use OTP digest helpers while keeping the existing OTP generator call signatures unchanged.
+import { generateOtp, verifyOtp, hashOtp } from "../utils/otp.js";
 import { generateToken } from "../utils/jwt.js";
 import {
   removeAuthCookie,
@@ -11,7 +16,18 @@ import BlockedToken from "../models/BlockedToken.js";
 import { isValidEmail, isValidPhoneNumber } from "../validations/phone.js";
 import { hashPassword, isValidPassword, validatePassword } from "../services/password.js";
 import { getIOFromReq } from "../utils/getIoFromReq.js";
-import { handleOtpSend } from "../services/twilioService.js";
+import { enqueueOutboxEvent } from "../services/outbox.js";
+// Fix B3: track per-user password failures without adding a Redis dependency.
+import { isLocked, recordFailure, reset as resetLoginFailures } from "../services/lockout.js";
+
+// Fix E1: retain the documented 30-day default while allowing deployment-specific policy.
+const getDeletedAccountRetentionDays = () => {
+  const value = Number.parseInt(process.env.RETENTION_DAYS || "30", 10);
+  return Number.isFinite(value) && value >= 0 ? value : 30;
+};
+
+// Fix E1/C1: avoid placing a full phone number in debug logs.
+const maskPhoneForAuthLog = (phone) => `${phone.slice(0, 2)}******${phone.slice(-2)}`;
 
 /*
 |--------------------------------------------------------------------------
@@ -29,49 +45,102 @@ import { handleOtpSend } from "../services/twilioService.js";
 
 export const initRegistration = async (req, res) => {
   try {
-    const { phone } = req.body || {};
+    // [DEPRECATED E1] Original input destructuring retained here as a comment after adding canonicalization.
+    /* const { phone } = req.body || {}; */
+    const { phone: submittedPhone } = req.body || {};
 
-    if (!phone) {
+    // [DEPRECATED E1] Original presence-only validation did not validate the phone format.
+    /* if (!phone) return sendRes(res, 400, false, "Phone number is required"); */
+    if (!submittedPhone || !isValidPhoneNumber(submittedPhone)) {
       return sendRes(
         res,
         400,
         false,
-        "Phone number is required"
+        "Valid phone number is required"
       );
     }
 
-    const user = await User.findOne({ phone });
+    // Store and query one canonical Indian mobile format so spaces/hyphens do
+    // not create lookup mismatches against the unique phone index.
+    const phone = submittedPhone.replace(/[\s-]/g, "");
 
-    if (user && user.profileStage === "complete") {
-      return sendRes(
-        res,
-        400,
-        false,
-        "User already exists"
+    // [DEPRECATED E1] Original lookup had no tombstone/retention migration path; retained for rollback reference.
+    /* const user = await User.findOne({ phone }); */
+    // Fix E1: identify existing users before applying lifecycle-specific branches.
+    let user = await User.findOne({ phone });
+
+    // Fix E1: record the actual decision inputs without logging the complete phone number.
+    console.log({ phone: maskPhoneForAuthLog(phone), found: !!user, status: user?.status, stage: user?.profileStage, branch: "E1-debug" });
+
+    // Fix E1: migrate legacy soft-deleted rows into the phone-retention registry and release the sparse unique phone key.
+    if (user?.status === "deleted") {
+      const deletedAt = user.deletedAt || user.updatedAt || new Date();
+      await DeletedPhone.updateOne(
+        { phone },
+        { $setOnInsert: { phone, deletedAt, originalUserId: user._id } },
+        { upsert: true, runValidators: true, setDefaultsOnInsert: true },
       );
+      // [DEPRECATED E1] Setting an optional phone field to null can occupy the sparse unique key; keep this forbidden form documented.
+      /* user.phone = null; */
+      user.phone = undefined;
+      await user.save();
+      user = null;
     }
 
+    // Fix E1: enforce the retention window before creating a fresh user identity for a tombstoned phone.
+    const deletedPhone = await DeletedPhone.findOne({ phone }).lean();
+    const retentionDays = getDeletedAccountRetentionDays();
+    const retentionCutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
+    // Fix E1: apply tombstone retention only when no live User document owns this normalized phone.
+    if (!user && deletedPhone && new Date(deletedPhone.deletedAt) > retentionCutoff) {
+      return sendRes(res, 409, false, "ACCOUNT_DELETION_RETENTION_ACTIVE", {
+        availableAt: new Date(new Date(deletedPhone.deletedAt).getTime() + retentionDays * 24 * 60 * 60 * 1000),
+      });
+    }
+
+    if (user?.status === "blocked") {
+      return sendRes(res, 403, false, "User account is not active");
+    }
+
+    // [DEPRECATED E1] Old duplicate check did not distinguish deleted records.
+    /* if (user && user.profileStage === "complete") return sendRes(res, 400, false, "User already exists"); */
+    // Fix E1: only active completed accounts are duplicates; the response follows sendRes's fixed envelope.
+    if (user && user.status === "active" && user.profileStage === "complete") {
+      return sendRes(res, 409, false, "ACCOUNT_EXISTS", { hint: "use_login" });
+    }
+
+    // Fix A7: document the three-minute registration TTL while preserving the existing generateOtp(3) call.
     const { code, expiresAt } = generateOtp(3);
-    setImmediate(async () => await handleOtpSend({ phone, otp: code }));
-
+    // [DEPRECATED E1] Phone-only update could race with a concurrent delete and return no matching user.
+    /* User.findOneAndUpdate({ phone }, update, { upsert: !user, runValidators: true }); */
+    // Fix E1: bind an existing-user OTP update to its observed status so delete/signup races fail cleanly.
+    const registrationFilter = user
+      ? { _id: user._id, phone, status: user.status }
+      : { phone };
     const newUser = await User.findOneAndUpdate(
-      { phone },
+      registrationFilter,
       {
         $set: {
-          otp: {
-            code,
-            expiresAt,
-            attempts: 0,
-          },
+          // [DEPRECATED A1] New registrations no longer persist OTP plaintext in the User document.
+          /* otp: { code, expiresAt, attempts: 0 }, */
+          // Fix A1: persist only the one-way digest while keeping the plaintext in the short-lived outbox task for delivery.
+          otp: { codeHash: hashOtp(code), expiresAt, attempts: 0 },
           isPhoneVerified: false,
         },
       },
       {
-        new: true,
-        upsert: true,
+        // Mongoose 9: return the upserted/current document without deprecated `new: true`.
+        returnDocument: "after",
+        // Existing deleted records are reused only after the OTP is verified;
+        // this avoids violating the unique phone index and preserves related
+        // documents keyed by the existing user ID.
+        upsert: !user,
         runValidators: true,
       },
     );
+    // Fix E1: report a concurrent account-state transition instead of dereferencing a null update result.
+    if (!newUser) return sendRes(res, 409, false, "ACCOUNT_STATE_CHANGED", { hint: "retry_registration" });
+    await enqueueOutboxEvent("otp.send", { phone, otp: code });
 
     /*
     |--------------------------------------------------------------------------
@@ -83,6 +152,7 @@ export const initRegistration = async (req, res) => {
       id: newUser._id.toString(),
       role: "user",
       purpose: "account_verification",
+      authVersion: newUser.authVersion || 0,
     });
 
     setAuthCookie(res, accessToken);
@@ -96,10 +166,13 @@ export const initRegistration = async (req, res) => {
     |
     */
 
+    // [DEPRECATED E1] Registration logs previously included the complete phone number.
+    /* logger.info({ userId: newUser._id.toString(), phone }, "Registration initialized"); */
+    // Fix E1: retain registration observability without writing a full phone number to logs.
     logger.info(
       {
         userId: newUser._id.toString(),
-        phone,
+        phone: maskPhoneForAuthLog(phone),
       },
       "Registration initialized"
     );
@@ -108,10 +181,15 @@ export const initRegistration = async (req, res) => {
       res,
       201,
       true,
-      "OTP sent successfully."
+      "OTP request queued for delivery."
     );
   } catch (error) {
     logger.error(error);
+
+    // A concurrent registration can win the unique-phone upsert race.
+    if (error?.code === 11000) {
+      return sendRes(res, 409, false, "An account already exists for this phone number");
+    }
 
     return sendRes(
       res,
@@ -200,8 +278,9 @@ export const verifyPhoneOtp = async (req, res) => {
     |--------------------------------------------------------------------------
     */
 
+    // Fix A1: explicitly load hidden OTP digest fields for new verification and legacy plaintext fallback.
     const user = await User.findById(id).select(
-      "phone otp isPhoneVerified"
+      "phone otp isPhoneVerified status deletedAt profileStage authVersion +otp.codeHash +otp.code +otp.expiresAt"
     );
 
     if (!user) {
@@ -219,7 +298,11 @@ export const verifyPhoneOtp = async (req, res) => {
     |--------------------------------------------------------------------------
     */
 
-    if (user.isPhoneVerified) {
+    if (user.status === "blocked") {
+      return sendRes(res, 403, false, "User account is not active");
+    }
+
+    if (user.isPhoneVerified && user.status !== "deleted") {
       return sendRes(
         res,
         400,
@@ -234,10 +317,10 @@ export const verifyPhoneOtp = async (req, res) => {
     |--------------------------------------------------------------------------
     */
 
-    if (
-      !user.otp?.code ||
-      !user.otp?.expiresAt
-    ) {
+    // [DEPRECATED A1] Legacy OTP existence check assumes every code is plaintext.
+    /* if (!user.otp?.code || !user.otp?.expiresAt) return sendRes(res, 400, false, "OTP expired or not found. Please request a new OTP."); */
+    // Fix A1: new rows validate their digest; old rows may still use the plaintext fallback.
+    if ((!user.otp?.codeHash && !user.otp?.code) || !user.otp?.expiresAt) {
       return sendRes(
         res,
         400,
@@ -278,6 +361,8 @@ export const verifyPhoneOtp = async (req, res) => {
         | Invalidate OTP
         */
 
+        // Fix A1: invalidate both digest and legacy plaintext after the attempt limit.
+        user.otp.codeHash = undefined;
         user.otp.code = null;
         user.otp.expiresAt = null;
 
@@ -339,12 +424,33 @@ export const verifyPhoneOtp = async (req, res) => {
     | Clear OTP after successful verification
     */
 
-    user.profileStage = "password";
+    const isReactivation = user.status === "deleted";
+    if (isReactivation) {
+      // Phone ownership is re-proven before restoring the existing identity.
+      // Keep its profile stage and linked records; do not create a duplicate
+      // User document with the same unique phone.
+      user.status = "active";
+      user.deletedAt = null;
+    } else {
+      user.profileStage = "password";
+    }
+    // Fix A1: clear the one-time digest after successful verification.
+    user.otp.codeHash = undefined;
     user.otp.code = null;
     user.otp.expiresAt = null;
     user.otp.attempts = 0;
 
     await user.save();
+
+    if (isReactivation && user.profileStage === "complete") {
+      const accessToken = generateToken({
+        id: user._id.toString(),
+        role: "user",
+        purpose: "grant_access",
+        authVersion: user.authVersion || 0,
+      });
+      setAuthCookie(res, accessToken);
+    }
 
     logger.info(
       {
@@ -385,20 +491,28 @@ export const verifyPhoneOtp = async (req, res) => {
 
 export const resendPhoneOtp = async (req, res) => {
   try {
-    const { phone } = req.body || {};
+    const { phone: submittedPhone } = req.body || {};
+    const { id, purpose } = req.user || {};
 
-    if (!phone) {
+    // A resend must prove possession of the account-verification session and
+    // may only rotate the OTP for the phone number already bound to that user.
+    if (!id || purpose !== "account_verification") {
+      return sendRes(res, 401, false, "Valid registration session required");
+    }
+
+    if (!submittedPhone || !isValidPhoneNumber(submittedPhone)) {
       return sendRes(
         res,
         400,
         false,
-        "Phone number is required"
+        "Valid phone number is required"
       );
     }
 
-    const user = await User.findOne({
-      phone,
-    });
+    const phone = submittedPhone.replace(/[\s-]/g, "");
+
+    // Fix A1: explicitly select OTP fields only where legacy retry logic needs them; new OTP writes use codeHash.
+    const user = await User.findOne({ _id: id, phone }).select("phone otp isPhoneVerified authVersion");
 
     if (!user) {
       return sendRes(
@@ -424,16 +538,21 @@ export const resendPhoneOtp = async (req, res) => {
     |--------------------------------------------------------------------------
     */
 
+    // [DEPRECATED A1] Old resend path stored OTP plaintext in users.otp.code.
+    /*
     const { code, expiresAt } = generateOtp(3);
-    setImmediate(async () => await handleOtpSend({ phone, otp: code }));
-
     user.otp = {
       code,
       expiresAt,
       attempts: 0,
     };
+    */
+    // Fix A7: keep the existing three-minute resend call; A1 changes only how the code is stored.
+    const { code, expiresAt } = generateOtp(3);
+    user.otp = { codeHash: hashOtp(code), expiresAt, attempts: 0 };
 
     await user.save();
+    await enqueueOutboxEvent("otp.send", { phone, otp: code });
 
     /*
     |--------------------------------------------------------------------------
@@ -444,7 +563,8 @@ export const resendPhoneOtp = async (req, res) => {
     const accessToken = generateToken({
       id: user._id.toString(),
       role: "user",
-      purpose: "phone_verification",
+      purpose: "account_verification",
+      authVersion: user.authVersion || 0,
     });
 
     setAuthCookie(res, accessToken);
@@ -466,7 +586,7 @@ export const resendPhoneOtp = async (req, res) => {
       res,
       200,
       true,
-      "OTP sent successfully"
+      "OTP request queued for delivery."
     );
   } catch (error) {
     logger.error(error);
@@ -484,7 +604,7 @@ export const signIn = async (req, res) => {
   try {
     const { username, password } = req.body || {};
 
-    if (!username || !password) {
+    if (typeof username !== "string" || !username || typeof password !== "string" || !password) {
       return sendRes(res, 400, false, "Username and password are required");
     }
 
@@ -495,29 +615,49 @@ export const signIn = async (req, res) => {
       return sendRes(res, 400, false, "Invalid username");
     }
 
-    const validPassword = isValidPassword(password);
+    // Strength rules apply when creating/changing a password, not at login;
+    // otherwise a valid legacy password can become impossible to use.
 
-    if (!validPassword) {
-      return sendRes(res, 400, false, "Invalid password-");
-    }
-
+    const normalizedUsername = isValidPhone ? username.replace(/[\s-]/g, "") : username.trim().toLowerCase();
+    // [DEPRECATED B3] Prior projection requested password without the Mongoose + override and returned no hash.
+    /* User.findOne({ phone: normalizedUsername }).select("password _id status isPhoneVerified authVersion"); */
+    // Fix B3: explicitly select the hidden password hash needed by bcrypt verification.
     const user = isValidPhone
-    ? await User.findOne({ phone: username }).select("password _id")
-    : await User.findOne({ email: username }).select("password _id");
+      ? await User.findOne({ phone: normalizedUsername }).select("+password _id status isPhoneVerified authVersion")
+      : await User.findOne({ email: normalizedUsername }).select("+password _id status authVersion");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
     }
-    const isPasswordValid = await validatePassword(password, user.password);
 
+    if (user.status !== "active") {
+      return sendRes(res, 403, false, "User account is not active");
+    }
+
+    if (isValidPhone && !user.isPhoneVerified) {
+      return sendRes(res, 403, false, "Phone number is not verified");
+    }
+
+    // Fix B3: reject known accounts during the lock window before spending bcrypt CPU.
+    if (isLocked(user._id)) {
+      return sendRes(res, 429, false, "Too many failed login attempts. Try again later.");
+    }
+
+    // [DEPRECATED B3] Original password comparison had no per-account failure lockout.
+    /* const isPasswordValid = await validatePassword(password, user.password); if (!isPasswordValid) return sendRes(res, 400, false, "Invalid password"); */
+    // Fix B3: record failures and reset the in-memory lockout state after a successful password check.
+    const isPasswordValid = await validatePassword(password, user.password);
     if (!isPasswordValid) {
+      recordFailure(user._id);
       return sendRes(res, 400, false, "Invalid password");
     }
+    resetLoginFailures(user._id);
 
     const accessToken = generateToken({
       id: user._id.toString(),
       role: "user",
       purpose: "grant_access",
+      authVersion: user.authVersion || 0,
     });
 
     setAuthCookie(res, accessToken);
@@ -533,13 +673,18 @@ export const signIn = async (req, res) => {
 // TODO: Sign in using OTP
 export const signInUsingOtp = async (req, res) => {
   try {
-    const { phone } = req.body || {};
+    const { phone: submittedPhone } = req.body || {};
 
-    if (!phone || !isValidPhoneNumber(phone)) {
+    if (!submittedPhone || !isValidPhoneNumber(submittedPhone)) {
       return sendRes(res, 400, false, "Valid phone number is required");
     }
 
-    const user = await User.findOne({ phone });
+    const phone = submittedPhone.replace(/[\s-]/g, "");
+
+    // [DEPRECATED C1] Previous phone lookup omitted the hidden password field and could not enforce password-first login.
+    /* const user = await User.findOne({ phone }); */
+    // Fix C1: password is select:false, so load it explicitly before deciding whether OTP login is allowed.
+    const user = await User.findOne({ phone }).select("+password");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
@@ -549,20 +694,45 @@ export const signInUsingOtp = async (req, res) => {
       return sendRes(res, 403, false, "User account is not active");
     }
 
+    if (!user.isPhoneVerified) {
+      return sendRes(res, 403, false, "Phone number is not verified");
+    }
+
+    // Fix C1: log a masked identifier and gate password-bearing accounts onto password login.
+    const allowPasswordlessOtp = process.env.ALLOW_PASSWORDLESS_OTP_LOGIN === "true";
+    console.log({ phone: maskPhoneForAuthLog(phone), hasPassword: !!user.password, branch: "C1" });
+    if (user.password) {
+      return sendRes(res, 400, false, "USE_PASSWORD_LOGIN", null);
+    }
+    // Fix C1: keep passwordless OTP opt-in so the default authentication gate is on.
+    if (!allowPasswordlessOtp) {
+      return sendRes(res, 403, false, "PASSWORDLESS_OTP_LOGIN_DISABLED", null);
+    }
+
+    // [DEPRECATED C1/A1] Original unconditional OTP path generated and stored plaintext without checking account credentials.
+    /*
     const { code, expiresAt } = generateOtp();
-    setImmediate(async () => await handleOtpSend({ phone, otp: code }));
     user.otp = {
       code,
       expiresAt,
       attempts: 0,
     };
+    */
+    // Fix A7: keep the existing default ten-minute OTP call; A1 changes only how the code is stored.
+    const { code, expiresAt } = generateOtp();
+    user.otp = { codeHash: hashOtp(code), expiresAt, attempts: 0 };
 
     await user.save();
+    await enqueueOutboxEvent("otp.send", { phone, otp: code });
 
+    // [DEPRECATED C2] Legacy shared phone_verification purpose remains accepted for already-issued sessions.
+    /* const token = generateToken({ id: user._id.toString(), role: "user", purpose: "phone_verification", authVersion: user.authVersion || 0 }); */
+    // Fix C2: bind new login OTP sessions to the login-verification purpose.
     const token = generateToken({
       id: user._id.toString(),
       role: "user",
-      purpose: "phone_verification",
+      purpose: "login_phone_verification",
+      authVersion: user.authVersion || 0,
     });
 
     setAuthCookie(res, token);
@@ -574,7 +744,7 @@ export const signInUsingOtp = async (req, res) => {
       "Sign in OTP generated"
     );
 
-    return sendRes(res, 200, true, "OTP sent successfully");
+    return sendRes(res, 200, true, "OTP request queued for delivery.");
   } catch (error) {
     logger.error(error);
     return sendRes(res, 500, false, "Internal server error");
@@ -591,11 +761,15 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
 
     const { id, purpose } = req.user || {};
 
-    if (!id || purpose !== "phone_verification") {
+    // [DEPRECATED C2] Old login OTP cookies used a purpose shared with password recovery.
+    /* if (!id || purpose !== "phone_verification") return sendRes(res, 401, false, "Invalid verification session"); */
+    // Fix C2: accept the new login scope and legacy tokens during backward-compatible rollout.
+    if (!id || !["login_phone_verification", "phone_verification"].includes(purpose)) {
       return sendRes(res, 401, false, "Invalid verification session");
     }
 
-    const user = await User.findById(id).select("otp status");
+    // Fix A1: verification needs hidden codeHash and legacy code while retaining status/version checks.
+    const user = await User.findById(id).select("otp status authVersion +otp.codeHash +otp.code +otp.expiresAt");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
@@ -605,7 +779,10 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
       return sendRes(res, 403, false, "User account is not active");
     }
 
-    if (!user.otp?.code || !user.otp?.expiresAt) {
+    // [DEPRECATED A1] Legacy OTP existence check assumes every code is plaintext.
+    /* if (!user.otp?.code || !user.otp?.expiresAt) return sendRes(res, 400, false, "OTP not found or expired"); */
+    // Fix A1: verify new OTP digests first and keep a fallback for legacy user rows.
+    if ((!user.otp?.codeHash && !user.otp?.code) || !user.otp?.expiresAt) {
       return sendRes(res, 400, false, "OTP not found or expired");
     }
 
@@ -628,10 +805,14 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
     user.otp = undefined;
     await user.save();
 
+    // [DEPRECATED A1] Duplicate clear/save is unnecessary; the existing clear above already consumes this OTP.
+    /* user.otp = undefined; await user.save(); */
+
     const accessToken = generateToken({
       id: user._id.toString(),
       role: "user",
       purpose: "grant_access",
+      authVersion: user.authVersion || 0,
     });
 
     setAuthCookie(res, accessToken);
@@ -651,11 +832,13 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
 // TODO: Forgot password with phone
 export const forgotPasswordPhone = async (req, res) => {
   try {
-    const { phone } = req.body || {};
+    const { phone: submittedPhone } = req.body || {};
 
-    if (!phone || !isValidPhoneNumber(phone)) {
+    if (!submittedPhone || !isValidPhoneNumber(submittedPhone)) {
       return sendRes(res, 400, false, "Valid phone number is required");
     }
+
+    const phone = submittedPhone.replace(/[\s-]/g, "");
 
     const user = await User.findOne({ phone });
 
@@ -667,21 +850,30 @@ export const forgotPasswordPhone = async (req, res) => {
       return sendRes(res, 403, false, "User account is not active");
     }
 
+    // [DEPRECATED A1] Old recovery path stored OTP plaintext in users.otp.code.
+    /*
     const { code, expiresAt } = generateOtp();
-    setImmediate(async () => await handleOtpSend({ phone, otp: code }));
-
     user.otp = {
       code,
       expiresAt,
       attempts: 0,
     };
+    */
+    // Fix A7: keep the existing default ten-minute OTP call; A1 changes only how the code is stored.
+    const { code, expiresAt } = generateOtp();
+    user.otp = { codeHash: hashOtp(code), expiresAt, attempts: 0 };
 
     await user.save();
+    await enqueueOutboxEvent("otp.send", { phone, otp: code });
 
+    // [DEPRECATED C2] Existing forgot-password OTP sessions used the shared phone_verification purpose.
+    /* const token = generateToken({ id: user._id.toString(), role: "user", purpose: "phone_verification", authVersion: user.authVersion || 0 }); */
+    // Fix C2: issue a distinct purpose for password-recovery OTP verification.
     const token = generateToken({
       id: user._id.toString(),
       role: "user",
-      purpose: "phone_verification",
+      purpose: "forgot_phone_verification",
+      authVersion: user.authVersion || 0,
     })
 
     setAuthCookie(res, token);
@@ -693,7 +885,7 @@ export const forgotPasswordPhone = async (req, res) => {
       "Forgot password OTP generated"
     );
 
-    return sendRes(res, 200, true, "OTP sent successfully");
+    return sendRes(res, 200, true, "OTP request queued for delivery.");
 
   } catch (error) {
     logger.error(error);
@@ -711,11 +903,15 @@ export const forgotPasswordPhoneVerify = async (req, res) => {
 
     const { id, purpose } = req.user || {};
 
-    if (!id || purpose !== "phone_verification") {
+    // [DEPRECATED C2] Old forgot-password OTP cookies used the same purpose as login OTP.
+    /* if (!id || purpose !== "phone_verification") return sendRes(res, 401, false, "Invalid verification session"); */
+    // Fix C2: accept recovery-scoped tokens plus legacy tokens while clients migrate.
+    if (!id || !["forgot_phone_verification", "phone_verification"].includes(purpose)) {
       return sendRes(res, 401, false, "Invalid verification session");
     }
 
-    const user = await User.findById(id).select("otp status");
+    // Fix A1: explicitly load hashed OTP and legacy plaintext fields during the migration window.
+    const user = await User.findById(id).select("otp status authVersion +otp.codeHash +otp.code +otp.expiresAt");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
@@ -725,7 +921,10 @@ export const forgotPasswordPhoneVerify = async (req, res) => {
       return sendRes(res, 403, false, "User account is not active");
     }
 
-    if (!user.otp?.code || !user.otp?.expiresAt) {
+    // [DEPRECATED A1] Legacy OTP existence check assumes every code is plaintext.
+    /* if (!user.otp?.code || !user.otp?.expiresAt) return sendRes(res, 400, false, "OTP not found or expired"); */
+    // Fix A1: verify new OTP digests first and keep a fallback for legacy user rows.
+    if ((!user.otp?.codeHash && !user.otp?.code) || !user.otp?.expiresAt) {
       return sendRes(res, 400, false, "OTP not found or expired");
     }
 
@@ -744,10 +943,15 @@ export const forgotPasswordPhoneVerify = async (req, res) => {
       return sendRes(res, 400, false, "Invalid or expired OTP");
     }
 
+    // Fix C3: consume the recovery OTP before issuing the short-purpose password-reset session.
+    user.otp = undefined;
+    await user.save();
+
     const accessToken = generateToken({
       id: user._id.toString(),
       role: "user",
       purpose: "grant_access_password",
+      authVersion: user.authVersion || 0,
     });
 
     setAuthCookie(res, accessToken);
@@ -783,12 +987,19 @@ export const forgotPasswordUpdate = async (req, res) => {
       return sendRes(res, 400, false, "Password must be at least 8 characters long");
     }
 
-    const user = await User.findById(id).select("password");
+    // [DEPRECATED D4] Reset previously loaded only password and left other sessions valid.
+    /* const user = await User.findById(id).select("password"); */
+    // Fix D4: load hidden credential/session fields before revoking sessions on password reset.
+    const user = await User.findById(id).select("+password +refreshToken authVersion");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
     }
 
+    // Fix D4: password reset invalidates all prior JWT versions and clears legacy refresh-token state.
+    user.authVersion = (user.authVersion || 0) + 1;
+    user.refreshToken = undefined;
+    user.refreshTokenHash = undefined;
     user.password = await hashPassword(password);
     await user.save();
 
@@ -824,8 +1035,33 @@ export const handleDeleteAccount = async (req, res) => {
       return sendRes(res, 403, false, "User account is not active");
     }
 
+    // Fix E1: use one timestamp for the retention tombstone and user soft-delete metadata.
+    const deletionTime = new Date();
+    // Fix E1: persist phone ownership in the retention registry before releasing the User unique-index value.
+    if (user.phone) {
+      const phone = String(user.phone).replace(/[\s-]/g, "");
+      await DeletedPhone.updateOne(
+        { phone },
+        { $set: { phone, deletedAt: deletionTime, originalUserId: user._id } },
+        { upsert: true, runValidators: true, setDefaultsOnInsert: true },
+      );
+    }
+
+    // [DEPRECATED E1] Keeping the phone on a soft-deleted User kept it reserved by the sparse unique index.
+    /* user.phone = user.phone; */
+    // Fix E1: unset rather than store null, because explicit null values can still occupy a sparse unique index key.
+    user.phone = undefined;
     user.status = "deleted";
+    user.deletedAt = deletionTime;
+    user.authVersion = (user.authVersion || 0) + 1;
+    user.otp = undefined;
+    user.refreshToken = undefined;
+    user.socketId = null;
     await user.save();
+
+    // Terminate current sockets in addition to rejecting future session checks.
+    req.app.get("io")?.in(id.toString()).disconnectSockets(true);
+    removeAuthCookie(res);
 
     logger.info(
       { userId: user._id.toString() },

@@ -1,4 +1,4 @@
-import express from "express";
+﻿import express from "express";
 import cors from "cors";
 import fs from "fs";
 import path from "path";
@@ -67,7 +67,32 @@ const apiLimiter = rateLimit({
   },
 });
 
+// OTP routes have direct provider cost and account lockout impact; keep a
+// separate per-client ceiling in addition to the general API limiter.
+const otpLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 5,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: "Too many verification requests. Please retry later." },
+});
+
+// Guest discovery can be called without an account cookie, so keep a separate
+// per-client ceiling in addition to the general API limiter.
+const guestDiscoveryLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { success: false, message: "Too many discovery requests. Please retry later." },
+});
+
 app.use("/api", apiLimiter);
+app.use("/api/v1/auth/init-registration", otpLimiter);
+app.use("/api/v1/auth/resend-phone-otp", otpLimiter);
+app.use("/api/v1/auth/phone/sign-in", otpLimiter);
+app.use("/api/v1/auth/forgot-password/phone", otpLimiter);
+app.use("/api/v1/app/guest", guestDiscoveryLimiter);
 
 /*
 |--------------------------------------------------------------------------
@@ -83,7 +108,7 @@ if (env.NODE_ENV !== "test") {
 
 /*
 |--------------------------------------------------------------------------
-| Razorpay Webhook — must run before JSON body parsing
+| Razorpay Webhook â€” must run before JSON body parsing
 |--------------------------------------------------------------------------
 */
 
@@ -115,6 +140,26 @@ app.use(
 */
 
 app.use(cookieParser());
+
+// [DEPRECATED F3, opt-in] The existing state-changing request pipeline stays unchanged unless CSRF_ENFORCE is enabled.
+// Fix F3: add an opt-in CSRF check after cookie parsing and preserve all existing middleware ordering.
+const requireCsrfHeader = (req, res, next) => {
+  if (process.env.CSRF_ENFORCE !== "true" || !["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) return next();
+  const requestedWith = req.get("x-requested-with");
+  const requestOrigin = req.get("origin");
+  let originMatches = false;
+  try {
+    originMatches = !!requestOrigin && new URL(requestOrigin).origin === new URL(env.CLIENT_URL).origin;
+  } catch {
+    originMatches = false;
+  }
+  if (requestedWith !== "XMLHttpRequest" && !originMatches) {
+    return sendRes(res, 403, false, "CSRF validation failed");
+  }
+  return next();
+};
+// Fix F3: activate the new CSRF middleware only when explicitly enabled by deployment configuration.
+app.use(requireCsrfHeader);
 
 /*
 |--------------------------------------------------------------------------
@@ -225,7 +270,9 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
   console.error("Error:", err);
 
-  const statusCode = err.statusCode || 500;
+  const statusCode = err.statusCode
+    || (err.code === "LIMIT_FILE_SIZE" ? 413 : null)
+    || (err.name === "MulterError" ? 400 : 500);
 
   res.status(statusCode).json({
     success: false,
@@ -235,3 +282,5 @@ app.use((err, req, res, next) => {
 });
 
 export default app;
+
+

@@ -46,7 +46,7 @@ export const SocketUserJoin = async (socket) => {
     const user = await User.findByIdAndUpdate(
       userId,
       { socketId },
-      { new: true }
+      { returnDocument: "after" }
     ).select("-password -otp -refreshToken");
 
     const profile = await Profile.findOne({ userId }).select("_id");
@@ -103,7 +103,7 @@ export const SocketUserLeave = async (socket) => {
     const user = await User.findOneAndUpdate(
       { _id: userId, socketId },
       { socketId: null },
-      { new: true }
+      { returnDocument: "after" }
     ).select("_id");
 
     if (!user) return; // a newer socket already took over

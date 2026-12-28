@@ -28,6 +28,7 @@
     "mongoose": "^9.10.1",
     "morgan": "^1.12.1",
     "multer": "^2.4.0",
+    "newman": "^6.2.3",
     "nodemailer": "^10.0.10",
     "pino": "^10.3.1",
     "pino-pretty": "^13.1.3",

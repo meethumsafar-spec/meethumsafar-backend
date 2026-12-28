@@ -12,10 +12,11 @@ const addDays = (date, days) =>
 const addMinutes = (date, minutes) =>
   new Date(date.getTime() + minutes * 60 * 1000);
 
+// Mongoose's session accessor is only called when a transaction was supplied.
+const applySession = (query, session) => session ? query.session(session) : query;
+
 export const fulfillPaidOrder = async (order, payment, session) => {
-  const existingOrder = await order.constructor
-    .findById(order._id)
-    .session(session);
+  const existingOrder = await applySession(order.constructor.findById(order._id), session);
 
   if (!existingOrder) {
     throw new Error("Order not found during fulfillment.");
@@ -25,10 +26,7 @@ export const fulfillPaidOrder = async (order, payment, session) => {
     return;
   }
 
-  const profile = await Profile.findOne({ userId: order.userId })
-    .select("_id")
-    .session(session)
-    .lean();
+  const profile = await applySession(Profile.findOne({ userId: order.userId }).select("_id"), session).lean();
 
   if (!profile) {
     throw new Error("Profile not found for paid order.");
@@ -44,9 +42,7 @@ export const fulfillPaidOrder = async (order, payment, session) => {
       throw new Error(`Unknown boost plan: ${order.planId}`);
     }
 
-    const duplicate = await ProfileBoost.findOne({ orderId: order._id })
-      .session(session)
-      .lean();
+    const duplicate = await applySession(ProfileBoost.findOne({ orderId: order._id }), session).lean();
 
     if (!duplicate) {
       await ProfileBoost.updateMany(
@@ -56,18 +52,17 @@ export const fulfillPaidOrder = async (order, payment, session) => {
           expiresAt: { $lte: now },
         },
         { $set: { status: "completed" } },
-        { session }
+        { ...(session ? { session } : {}) }
       );
 
-      const latestBoost = await ProfileBoost.findOne({
+      const latestBoostQuery = ProfileBoost.findOne({
         profileId,
         status: "active",
         expiresAt: { $gt: now },
       })
         .sort({ expiresAt: -1 })
-        .select("expiresAt")
-        .session(session)
-        .lean();
+        .select("expiresAt");
+      const latestBoost = await applySession(latestBoostQuery, session).lean();
 
       const startedAt =
         latestBoost && latestBoost.expiresAt > now
@@ -86,7 +81,7 @@ export const fulfillPaidOrder = async (order, payment, session) => {
             status: "active",
           },
         ],
-        { session }
+        { ...(session ? { session } : {}) }
       );
     }
 
@@ -100,43 +95,34 @@ export const fulfillPaidOrder = async (order, payment, session) => {
       throw new Error(`Unknown Premium plan: ${order.planId}`);
     }
 
-    const duplicate = await PremiumSubscription.findOne({
+    let account = await applySession(PremiumAccount.findOne({ profileId }), session);
+    if (!account) {
+      [account] = await PremiumAccount.create([{ profileId }], session ? { session } : {});
+    }
+
+    await PremiumSubscription.updateMany(
+      {
+        profileId,
+        status: { $in: ["active", "upcoming"] },
+        expiresAt: { $lte: now },
+      },
+      { $set: { status: "completed" } },
+      session ? { session } : {},
+    );
+
+    const duplicate = await applySession(PremiumSubscription.findOne({
       orderId: order._id,
-    })
-      .session(session)
-      .lean();
+    }), session).lean();
 
     if (!duplicate) {
-      let account = await PremiumAccount.findOne({ profileId }).session(
-        session
-      );
-
-      if (!account) {
-        [account] = await PremiumAccount.create(
-          [{ profileId }],
-          { session }
-        );
-      }
-
-      await PremiumSubscription.updateMany(
-        {
-          profileId,
-          status: { $in: ["active", "upcoming"] },
-          expiresAt: { $lte: now },
-        },
-        { $set: { status: "completed" } },
-        { session }
-      );
-
-      const latestSubscription = await PremiumSubscription.findOne({
+      const latestSubscriptionQuery = PremiumSubscription.findOne({
         profileId,
         status: { $in: ["active", "upcoming"] },
         expiresAt: { $gt: now },
       })
         .sort({ expiresAt: -1 })
-        .select("expiresAt")
-        .session(session)
-        .lean();
+        .select("expiresAt");
+      const latestSubscription = await applySession(latestSubscriptionQuery, session).lean();
 
       const currentExpiry =
         account.planType === "premium" &&
@@ -166,30 +152,49 @@ export const fulfillPaidOrder = async (order, payment, session) => {
             status: startedAt.getTime() <= now.getTime() ? "active" : "upcoming",
           },
         ],
-        { session }
+        session ? { session } : {}
       );
 
-      const activeSegment =
-        startedAt.getTime() <= now.getTime();
-
-      account.planType = "premium";
-      account.planId = activeSegment
-        ? order.planId
-        : account.planId || PREMIUM_CONFIG.free.planId;
-      account.subscriptionStartedAt =
-        currentExpiry && account.subscriptionStartedAt
-          ? account.subscriptionStartedAt
-          : activeSegment
-            ? startedAt
-            : account.subscriptionStartedAt;
-      account.subscriptionExpiresAt = expiresAt;
-      account.subscriptionPaymentId = activeSegment
-        ? payment.id
-        : account.subscriptionPaymentId;
-      account.autoRenew = false;
-
-      await account.save({ session });
     }
+
+    // Reconcile the account projection even on a retry where the entitlement
+    // row already exists but a prior process failed before saving the account.
+    const [latestSubscription, activeSubscription] = await Promise.all([
+      applySession(PremiumSubscription.findOne({
+        profileId,
+        status: { $in: ["active", "upcoming"] },
+        expiresAt: { $gt: now },
+      }).sort({ expiresAt: -1 }), session).lean(),
+      applySession(PremiumSubscription.findOne({
+        profileId,
+        status: "active",
+        startedAt: { $lte: now },
+        expiresAt: { $gt: now },
+      }).sort({ startedAt: -1 }), session).lean(),
+    ]);
+
+    if (latestSubscription) {
+      account.planType = "premium";
+      account.subscriptionExpiresAt = latestSubscription.expiresAt;
+      account.autoRenew = false;
+      if (activeSubscription) {
+        account.planId = activeSubscription.planId;
+        account.subscriptionStartedAt = activeSubscription.startedAt;
+        account.subscriptionPaymentId = activeSubscription.paymentId;
+      } else {
+        account.planId = PREMIUM_CONFIG.free.planId;
+        account.subscriptionStartedAt = null;
+        account.subscriptionPaymentId = null;
+      }
+    } else {
+      account.planType = "free";
+      account.planId = PREMIUM_CONFIG.free.planId;
+      account.subscriptionStartedAt = null;
+      account.subscriptionExpiresAt = null;
+      account.subscriptionPaymentId = null;
+      account.autoRenew = false;
+    }
+    await account.save(session ? { session } : {});
 
     return;
   }

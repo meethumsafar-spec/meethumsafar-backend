@@ -1,4 +1,5 @@
 import Profile from "../models/profileSchema.js";
+import mongoose from "mongoose";
 import Interaction from "../models/Interaction.js";
 import Match from "../models/Match.js";
 import ChatThread from "../models/chatThread.js";
@@ -6,6 +7,7 @@ import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
 import { handleCreateNotification } from "./notificationController.js";
 import { NOTIFICATION_TYPES, sendNewMatch_Event, sendNotification } from "../sockets/sendNotification.js";
+import { enqueueOutboxEvent } from "../services/outbox.js";
 
 // Create match and chat thread using Profile IDs
 const createMatchAndChatThread = async (profileId, targetProfileId) => {
@@ -17,7 +19,7 @@ const createMatchAndChatThread = async (profileId, targetProfileId) => {
             $setOnInsert: { userOneId, userTwoId, matchedAt: new Date() }, 
             $set: { status: "active", unmatchedAt: null } 
         },
-        { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
     );
 
     const chatThread = await ChatThread.findOneAndUpdate(
@@ -25,7 +27,7 @@ const createMatchAndChatThread = async (profileId, targetProfileId) => {
         { 
             $setOnInsert: { matchId: match._id, participants: [userOneId, userTwoId], status: "active" } 
         },
-        { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+        { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
     );
 
     return { match, chatThread };
@@ -40,6 +42,7 @@ export const handleLike = async (req, res) => {
 
         if (!id) return sendRes(res, 401, false, "Authentication required");
         if (!profileIdParam) return sendRes(res, 400, false, "Target profile ID is required");
+        if (!mongoose.Types.ObjectId.isValid(profileIdParam)) return sendRes(res, 400, false, "Invalid target profile ID");
 
         const profile = await Profile.findOne({ userId: id }).select("_id");
         if (!profile) return sendRes(res, 404, false, "Profile not found");
@@ -48,10 +51,12 @@ export const handleLike = async (req, res) => {
             return sendRes(res, 400, false, "You cannot like yourself");
         }
 
+        const previousInteraction = await Interaction.findOne({ fromUserId: profile._id, toUserId: profileIdParam }).select("type").lean();
+        const alreadyLiked = previousInteraction?.type === "like";
         const interaction = await Interaction.findOneAndUpdate(
             { fromUserId: profile._id, toUserId: profileIdParam },
             { $set: { type: "like" } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
 
         const reverseInteraction = await Interaction.findOne({ 
@@ -61,55 +66,35 @@ export const handleLike = async (req, res) => {
         });
 
         if (!reverseInteraction) {
-            // Send notification
-            setImmediate(async () => {
-                const notification = await handleCreateNotification({
-                    type: NOTIFICATION_TYPES.LIKE,
-                    sender: profile._id,
-                    recipient: profileIdParam,
-                });
-        
-                await sendNotification({
-                    req,
-                    type: NOTIFICATION_TYPES.LIKE,
-                    title: notification.title,
-                    body: notification.body,
-                    userId: profileIdParam,
-                    referenceId: notification.referenceId,
-                });
-    
-            },0);
-            return sendRes(res, 200, true, "Like sent successfully", { interaction, matched: false });
+            // [DEPRECATED] Only the first in-memory observation queued a Like notification.
+            // if (!alreadyLiked) enqueueOutboxEvent(...);
+            // Always retry the durable enqueue; its stable key makes duplicate requests safe.
+            await enqueueOutboxEvent("notification.create", {
+                type: NOTIFICATION_TYPES.LIKE,
+                sender: profile._id,
+                recipient: profileIdParam,
+                title: "New Like!",
+                body: "Someone liked your profile.",
+            }, `like:${profile._id}:${profileIdParam}`);
+            return sendRes(res, 200, true, "Like sent successfully", { interaction, matched: false, alreadyLiked });
         }
 
         const { match, chatThread } = await createMatchAndChatThread(profile._id, profileIdParam);
 
-        // Send notification
-        setImmediate(async () => {
-            const notification = await handleCreateNotification({
-                type: NOTIFICATION_TYPES.MATCH,
-                sender: profile._id,
-                recipient: profileIdParam,
-                referenceId: match._id,
-            });
-    
-            await sendNotification({
-                req,
-                type: NOTIFICATION_TYPES.MATCH,
-                title: notification.title,
-                body: notification.body,
-                userId: profileIdParam,
-                referenceId: notification.referenceId,
-            });
-            
-            await sendNewMatch_Event({
-                req,
-                userId: profileIdParam,
-                matchId: match._id.toString(),
-                chatThreadId: chatThread._id.toString(),
-            });
-
-        },0);
+        await enqueueOutboxEvent("notification.create", {
+            type: NOTIFICATION_TYPES.MATCH,
+            sender: profile._id,
+            recipient: profileIdParam,
+            referenceId: match._id,
+            title: "It's a Match!",
+            body: "You have a new match.",
+        }, `match-notification:${match._id}:${profileIdParam}`);
+        await enqueueOutboxEvent("match.new", {
+            senderProfileId: profile._id,
+            recipientProfileId: profileIdParam,
+            matchId: match._id.toString(),
+            chatThreadId: chatThread._id.toString(),
+        }, `match-event:${match._id}:${profileIdParam}`);
 
         logger.info(
             { 
@@ -148,7 +133,7 @@ export const handleReject = async (req, res) => {
         const interaction = await Interaction.findOneAndUpdate(
             { fromUserId: profile._id, toUserId: profileIdParam },
             { $set: { type: "reject" } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
 
         return sendRes(res, 200, true, "Profile rejected successfully", { interaction, matched: false });
@@ -178,7 +163,7 @@ export const handleSuperlike = async (req, res) => {
         const interaction = await Interaction.findOneAndUpdate(
             { fromUserId: profile._id, toUserId: profileIdParam },
             { $set: { type: "superlike" } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
 
         const reverseInteraction = await Interaction.findOne({ 
@@ -189,55 +174,32 @@ export const handleSuperlike = async (req, res) => {
 
         
         if (!reverseInteraction) {
-            // Send notification
-            setImmediate(async () => {
-                const notification = await handleCreateNotification({
-                    type: NOTIFICATION_TYPES.SUPER_LIKE,
-                    sender: profile._id,
-                    recipient: profileIdParam,
-                });
-        
-                await sendNotification({
-                    req,
-                    type: NOTIFICATION_TYPES.SUPER_LIKE,
-                    title: notification.title,
-                    body: notification.body,
-                    userId: profileIdParam,
-                    referenceId: notification.referenceId,
-                });
-
-            },0);
+            await enqueueOutboxEvent("notification.create", {
+                type: NOTIFICATION_TYPES.SUPER_LIKE,
+                sender: profile._id,
+                recipient: profileIdParam,
+                title: "Someone Super Liked You",
+                body: "Someone sent you a Super Like.",
+            });
             return sendRes(res, 200, true, "Superlike sent successfully", { interaction, matched: false });
         }
 
         const { match, chatThread } = await createMatchAndChatThread(profile._id, profileIdParam);
 
-        // Send notification
-        setImmediate(async () => {
-            const notification = await handleCreateNotification({
-                type: NOTIFICATION_TYPES.MATCH,
-                sender: profile._id,
-                recipient: profileIdParam,
-                referenceId: match._id,
-            });
-    
-            await sendNotification({
-                req,
-                type: NOTIFICATION_TYPES.MATCH,
-                title: notification.title,
-                body: notification.body,
-                userId: profileIdParam,
-                referenceId: notification.referenceId,
-            });
-
-            await sendNewMatch_Event({
-                req,
-                userId: profileIdParam,
-                matchId: match._id.toString(),
-                chatThreadId: chatThread._id.toString(),
-            });
-
-        },0);
+        await enqueueOutboxEvent("notification.create", {
+            type: NOTIFICATION_TYPES.MATCH,
+            sender: profile._id,
+            recipient: profileIdParam,
+            referenceId: match._id,
+            title: "It's a Match!",
+            body: "You have a new match.",
+        });
+        await enqueueOutboxEvent("match.new", {
+            senderProfileId: profile._id,
+            recipientProfileId: profileIdParam,
+            matchId: match._id.toString(),
+            chatThreadId: chatThread._id.toString(),
+        });
 
         logger.info(
             { 

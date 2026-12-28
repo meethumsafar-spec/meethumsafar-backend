@@ -5,6 +5,13 @@ import crypto from "crypto";
 const JWT_SECRET = env.JWT_SECRET;
 const JWT_EXPIRES_IN = "30d";
 
+// Fix C2: publish route-specific OTP purpose strings while retaining legacy phone_verification compatibility.
+export const TOKEN_PURPOSES = Object.freeze({
+  LOGIN_PHONE_VERIFICATION: "login_phone_verification",
+  FORGOT_PHONE_VERIFICATION: "forgot_phone_verification",
+  LEGACY_PHONE_VERIFICATION: "phone_verification",
+});
+
 if (!JWT_SECRET) {
   throw new Error("JWT_SECRET is not configured");
 }

@@ -1,4 +1,6 @@
 import http from "http";
+import path from "path";
+import { pathToFileURL } from "url";
 import { Server } from "socket.io";
 
 import app from "./src/app.js";
@@ -6,6 +8,7 @@ import connectDB from "./src/config/db.js";
 import env from "./src/config/env.js";
 import SocketAuth from "./src/sockets/Auth.js";
 import { SocketPresenceSync, SocketUserJoin, SocketUserLeave } from "./src/sockets/SocketUser.js";
+import { startOutboxWorker } from "./src/workers/outboxWorker.js";
 
 const startServer = async () => {
   try {
@@ -27,6 +30,8 @@ const startServer = async () => {
 
     // Attach `io` to Express so controllers can access it via `req.app.get("io")`
     app.set("io", io);
+    // Drain durable socket/SMS tasks from the database after startup.
+    startOutboxWorker(() => io);
 
     io.use(SocketAuth);
 
@@ -60,4 +65,11 @@ const startServer = async () => {
   }
 };
 
-startServer();
+// Vercel imports this module as a request handler; only start a persistent
+// HTTP/Socket.IO listener when the file is launched directly with Node.
+export default app;
+
+const launchedDirectly = process.argv[1]
+  && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (launchedDirectly) startServer();

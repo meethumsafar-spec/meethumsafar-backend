@@ -1,5 +1,5 @@
 import express from "express";
-import userAuth from "../middleware/userAuth.js";
+import userAuth from "../middleware/profileAuth.js";
 import {
     getProfile,
     handleUpdateBasicDetails,
@@ -13,7 +13,7 @@ import {
     handleUpdatePassword,
     handlePreferences
 } from "../controllers/userProfileController.js";
-import { uploadMultiple } from "../middleware/upload.js";
+import { uploadMultiple, uploadConcurrencyGuard } from "../middleware/upload.js";
 
 const router = express.Router();
 
@@ -27,6 +27,6 @@ router.patch("/location", userAuth, handleUpdateLocation);
 router.patch("/prompts", userAuth, handleUpdatePrompts);
 router.patch("/password", userAuth, handleUpdatePassword);
 router.patch("/preference", userAuth, handlePreferences);
-router.post("/images", userAuth, uploadMultiple("images", 6), handleUploadProfileImages);
+router.post("/images", userAuth, uploadConcurrencyGuard, uploadMultiple("images", 6), handleUploadProfileImages);
 
 export default router;

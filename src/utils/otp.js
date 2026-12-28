@@ -1,3 +1,5 @@
+// Fix A1: use Node's built-in crypto for OTP digesting and constant-time comparison.
+import crypto from "crypto";
 
 /**
  * Generate a 6-digit OTP
@@ -24,7 +26,10 @@ export const generateOtp = (expiresInMinutes = 10) => {
  * @returns {boolean}
  */
 export const verifyOtp = (otp, enteredCode) => {
-  if (!otp?.code || !otp?.expiresAt) {
+  // [DEPRECATED A1] The old guard required plaintext and rejected digest-only OTP rows.
+  /* if (!otp?.code || !otp?.expiresAt) return false; */
+  // Fix A1: accept new digest-only records while retaining plaintext fallback for legacy rows.
+  if ((!otp?.codeHash && !otp?.code) || !otp?.expiresAt) {
     return false;
   }
 
@@ -32,5 +37,29 @@ export const verifyOtp = (otp, enteredCode) => {
     return false;
   }
 
+  // Fix A1: prefer the digest for new rows; plaintext comparison remains only for legacy OTP rows.
+  if (otp.codeHash) {
+    const expected = Buffer.from(otp.codeHash, "hex");
+    const actual = Buffer.from(hashOtp(enteredCode), "hex");
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  }
+
+  // [DEPRECATED A1] Plaintext-only comparison is retained for rows created before codeHash rollout.
   return otp.code === enteredCode;
+};
+// [DEPRECATED A1] Original late crypto import moved to the module header; import retained here as a comment for rollback history.
+// import crypto from "crypto";
+
+// Fix A7: expose the current flow-specific TTLs without changing existing callers.
+export const REGISTRATION_OTP_MINUTES = 3;
+// Fix A7: login OTP currently retains the existing 10-minute lifetime.
+export const LOGIN_OTP_MINUTES = 10;
+// Fix A7: forgot-password OTP currently retains the existing 10-minute lifetime.
+export const FORGOT_OTP_MINUTES = 10;
+
+// Fix A1: hash OTPs with a dedicated pepper when configured, falling back to required JWT_SECRET for backward-compatible startup.
+export const hashOtp = (code) => {
+  const pepper = process.env.OTP_PEPPER || process.env.JWT_SECRET;
+  if (!pepper) throw new Error("OTP_PEPPER or JWT_SECRET must be configured");
+  return crypto.createHash("sha256").update(`${code}${pepper}`).digest("hex");
 };

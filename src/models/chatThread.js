@@ -4,7 +4,7 @@ const chatThreadSchema = new mongoose.Schema(
     {
         matchId: {
             type: mongoose.Schema.Types.ObjectId,
-            ref: "Profile",
+            ref: "Match",
             required: true,
             unique: true,
             index: true,

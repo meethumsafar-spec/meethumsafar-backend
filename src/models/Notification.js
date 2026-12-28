@@ -48,6 +48,12 @@ const NotificationSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       default: null,
     },
+    // Stable outbox key prevents duplicate persisted notifications on retries.
+    outboxEventId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "OutboxEvent",
+      default: undefined,
+    },
   },
   {
     timestamps: true, // Automatically creates `createdAt` and `updatedAt` for showing exact time
@@ -56,5 +62,9 @@ const NotificationSchema = new mongoose.Schema(
 
 // Compound index for fast querying of a user's unread or recent notifications
 NotificationSchema.index({ recipient: 1, createdAt: -1 });
+NotificationSchema.index(
+  { outboxEventId: 1 },
+  { unique: true, partialFilterExpression: { outboxEventId: { $type: "objectId" } } },
+);
 
 export default mongoose.model("Notification", NotificationSchema);

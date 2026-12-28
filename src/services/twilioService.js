@@ -7,7 +7,8 @@ const client = twilio(
   env.TWILIO.AUTH_TOKEN,
 );
 
-export const sendSms = async ({ to, body }) => {
+// Fix G2: accept an optional event key while preserving the existing one-object call signature for all callers.
+export const sendSms = async ({ to, body, idempotencyKey }) => {
   try {
     if (!to) {
       throw new Error("Recipient phone number is required.");
@@ -17,12 +18,31 @@ export const sendSms = async ({ to, body }) => {
       throw new Error("SMS body is required.");
     }
 
-    const { sid, errorCode, errorMessage, status } =
-      await client.messages.create({
-        body,
-        from: env.TWILIO.PHONE_NUMBER,
-        to,
+    // [DEPRECATED G2] The original Twilio helper had no provider request idempotency header.
+    /* const response = await client.messages.create({ body, from: env.TWILIO.PHONE_NUMBER, to }); */
+    // Fix G2: send OTP event ids as Idempotency-Key using the existing Twilio client's authenticated request method.
+    let response;
+    if (idempotencyKey) {
+      const twilioResponse = await client.request({
+        method: "post",
+        uri: `https://api.twilio.com/2010-04-01/Accounts/${env.TWILIO.ACCOUNT_SID}/Messages.json`,
+        data: { To: to, From: env.TWILIO.PHONE_NUMBER, Body: body },
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+          "Idempotency-Key": String(idempotencyKey),
+        },
       });
+      if (twilioResponse.statusCode < 200 || twilioResponse.statusCode >= 300) {
+        throw new Error(`Twilio rejected SMS request with status ${twilioResponse.statusCode}`);
+      }
+      const result = typeof twilioResponse.body === "string" ? JSON.parse(twilioResponse.body) : twilioResponse.body;
+      response = { sid: result.sid, errorCode: result.error_code, errorMessage: result.error_message, status: result.status };
+    } else {
+      // Fix G2: preserve the original SDK path for existing direct callers without an event key.
+      response = await client.messages.create({ body, from: env.TWILIO.PHONE_NUMBER, to });
+    }
+    const { sid, errorCode, errorMessage, status } = response;
 
     return { sid, errorCode, errorMessage, status };
   } catch (error) {
@@ -61,7 +81,8 @@ const normalizePhoneNumber = (phone) => {
   return null;
 };
 
-export const handleOtpSend = async ({ phone, otp }) => {
+// Fix G2: thread the optional stable outbox key through OTP delivery without changing required arguments.
+export const handleOtpSend = async ({ phone, otp, idempotencyKey }) => {
   try {
     const formattedPhone = normalizePhoneNumber(phone);
 
@@ -78,6 +99,7 @@ export const handleOtpSend = async ({ phone, otp }) => {
     const result = await sendSms({
       to: formattedPhone,
       body: messageTemplate,
+      idempotencyKey,
     });
 
     console.log("OTP SMS request completed:", {

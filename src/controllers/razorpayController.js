@@ -291,7 +291,6 @@ export const handleRzWebhook = async (req, res) => {
       return sendRes(res, 400, false, "Invalid captured payment payload.");
     }
 
-    // Find the order outside of a transaction
     const order = await RazorpayOrder.findOne({
       razorpayOrderId: payment.order_id,
     });
@@ -318,17 +317,61 @@ export const handleRzWebhook = async (req, res) => {
       return res.status(200).json({ received: true, eventId: eventId || undefined });
     }
 
-    order.status = "paid";
-    order.razorpayPaymentId = payment.id;
-    order.paidAt = order.paidAt || new Date();
-    order.fulfillmentStatus = "processing";
-    await order.save();
+    // Atomically claim one delivery. A lease allows safe retry if a process
+    // dies after claiming; unique entitlement orderIds protect side effects.
+    const leaseExpiry = new Date(Date.now() - 2 * 60 * 1000);
+    const claimedOrder = await RazorpayOrder.findOneAndUpdate(
+      {
+        _id: order._id,
+        $and: [
+          {
+            $or: [
+              { fulfillmentStatus: { $in: ["pending", "failed"] } },
+              { fulfillmentStatus: { $exists: false } },
+              { fulfillmentStatus: "processing", fulfillmentStartedAt: { $lte: leaseExpiry } },
+            ],
+          },
+          {
+            $or: [
+              { razorpayPaymentId: null },
+              { razorpayPaymentId: payment.id },
+            ],
+          },
+        ],
+      },
+      {
+        $set: {
+          status: "paid",
+          razorpayPaymentId: payment.id,
+          paidAt: order.paidAt || new Date(),
+          fulfillmentStatus: "processing",
+          fulfillmentStartedAt: new Date(),
+        },
+      },
+      { returnDocument: "after" },
+    );
 
-    // Pass null or omit the session parameter in your fulfillment service if it requires one
-    await fulfillPaidOrder(order, payment);
+    if (!claimedOrder) {
+      const latest = await RazorpayOrder.findById(order._id).select("fulfillmentStatus").lean();
+      if (latest?.fulfillmentStatus === "completed" || latest?.fulfillmentStatus === "processing") {
+        return res.status(200).json({ received: true, eventId: eventId || undefined });
+      }
+      return sendRes(res, 409, false, "Payment fulfillment is already claimed.");
+    }
 
-    order.fulfillmentStatus = "completed";
-    await order.save();
+    try {
+      await fulfillPaidOrder(claimedOrder, payment);
+      await RazorpayOrder.updateOne(
+        { _id: claimedOrder._id, fulfillmentStatus: "processing", razorpayPaymentId: payment.id },
+        { $set: { fulfillmentStatus: "completed", fulfillmentStartedAt: null } },
+      );
+    } catch (fulfillmentError) {
+      await RazorpayOrder.updateOne(
+        { _id: claimedOrder._id, fulfillmentStatus: "processing", razorpayPaymentId: payment.id },
+        { $set: { fulfillmentStatus: "failed", fulfillmentStartedAt: null } },
+      );
+      throw fulfillmentError;
+    }
 
     return res.status(200).json({
       received: true,

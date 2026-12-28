@@ -64,6 +64,14 @@ const userSchema = new mongoose.Schema(
       index: true,
     },
 
+    // Incremented on account deletion so sessions issued before deletion stay
+    // invalid even if the owner later reactivates the same account by OTP.
+    authVersion: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+
     // ==============================
     // Verification
     // ==============================
@@ -83,6 +91,12 @@ const userSchema = new mongoose.Schema(
     // ==============================
 
     otp: {
+      // Fix A1: keep a one-way OTP digest for all newly issued verification codes.
+      codeHash: {
+        type: String,
+        select: false,
+      },
+
       code: {
         type: String,
         select: false,
@@ -100,6 +114,12 @@ const userSchema = new mongoose.Schema(
     },
 
     refreshToken: {
+      type: String,
+      select: false,
+    },
+
+    // Fix F1: optional hashed opaque refresh-token storage for future rotation; current access-token flow remains unchanged.
+    refreshTokenHash: {
       type: String,
       select: false,
     },

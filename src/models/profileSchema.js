@@ -101,6 +101,14 @@ const profileSchema = new mongoose.Schema(
       },
     },
 
+    // Cached reverse-geocoded label; profile reads must not call an external service.
+    locationName: {
+      type: String,
+      trim: true,
+      maxlength: 160,
+      default: null,
+    },
+
     profession: {
       type: String,
       trim: true,

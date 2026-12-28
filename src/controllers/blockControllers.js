@@ -62,7 +62,7 @@ export const handleBlockUser = async (req, res) => {
         ],
       },
       { $set: { status: "unmatched", unmatchedAt: now } },
-      { new: true },
+      { returnDocument: "after" },
     );
 
     // 3. Block the thread and EVERY chat document (100-message chunk) under it
@@ -70,7 +70,7 @@ export const handleBlockUser = async (req, res) => {
       const thread = await ChatThread.findOneAndUpdate(
         { matchId: match._id },
         { $set: { status: "blocked", blockedBy: me, blockedAt: now } },
-        { new: true },
+        { returnDocument: "after" },
       )
         .select("_id")
         .lean();
@@ -146,7 +146,7 @@ export const handleUnblockUser = async (req, res) => {
       const thread = await ChatThread.findOneAndUpdate(
         { matchId: match._id, blockedBy: me, status: "blocked" },
         { $set: { status: "closed" } },
-        { new: true },
+        { returnDocument: "after" },
       )
         .select("_id")
         .lean();

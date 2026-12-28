@@ -97,7 +97,7 @@ export const getMyPremiumData = async (req, res) => {
     let account = await PremiumAccount.findOneAndUpdate(
       { profileId },
       { $setOnInsert: { profileId } },
-      { new: true, upsert: true, setDefaultsOnInsert: true }
+      { returnDocument: "after", upsert: true, setDefaultsOnInsert: true }
     );
 
     await PremiumSubscription.updateMany(

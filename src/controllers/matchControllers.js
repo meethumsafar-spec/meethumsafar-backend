@@ -1,5 +1,6 @@
 import Profile from "../models/profileSchema.js";
 import ChatThread from "../models/chatThread.js";
+import Chat from "../models/Chat.js";
 import Match from "../models/Match.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
@@ -34,6 +35,12 @@ export const getMatches = async (req, res) => {
         const hasMore = matches.length > limit;
         const results = hasMore ? matches.slice(0, limit) : matches;
 
+        // One query retrieves thread IDs for the entire page rather than one per match.
+        const threads = await ChatThread.find({ matchId: { $in: results.map((match) => match._id) } })
+            .select("_id matchId")
+            .lean();
+        const threadByMatch = new Map(threads.map((thread) => [String(thread.matchId), thread._id]));
+
         const formattedMatches = await Promise.all(results.map(async (match) => {
             const userOne = match.userOneId;
             const userTwo = match.userTwoId;
@@ -42,7 +49,7 @@ export const getMatches = async (req, res) => {
 
             return {
                 ...match,
-                chatThreadId: await getLatestChatThreadId(match._id),
+                chatThreadId: threadByMatch.get(String(match._id)) || null,
                 userOneId: { ...userOne, images: null, avatar: userOneAvatar },
                 userTwoId: { ...userTwo, images: null, avatar: userTwoAvatar },
             };
@@ -73,6 +80,20 @@ export const unmatch = async (req, res) => {
         match.status = "unmatched";
         match.unmatchedAt = new Date();
         await match.save();
+
+        // Close the conversation when its match is ended so old thread IDs
+        // cannot continue to authorize message mutations.
+        const thread = await ChatThread.findOneAndUpdate(
+            { matchId: match._id, status: "active" },
+            { $set: { status: "closed" } },
+            { returnDocument: "after" },
+        ).select("_id").lean();
+        if (thread) {
+            await Chat.updateMany(
+                { threadId: thread._id, status: "active" },
+                { $set: { status: "closed" } },
+            );
+        }
 
         return sendRes(res, 200, true, "Unmatched successfully", { matchId: match._id, status: match.status, unmatchedAt: match.unmatchedAt });
     } catch (error) {

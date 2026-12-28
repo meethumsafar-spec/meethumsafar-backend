@@ -8,6 +8,7 @@ import {
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import s3Client from "../config/s3.js";
 import env from "../config/env.js";
+import { enqueueOutboxEvent } from "./outbox.js";
 
 const BUCKET_NAME = env.AWS.BUCKET;
 
@@ -38,9 +39,23 @@ export const uploadSingleFile = async ({file, folder = "uploads"}) => {
 export const uploadMultipleFiles = async ({files, folder = "uploads"}) => {
     if (!files?.length) throw new Error("Files are required");
 
-    return Promise.all(
+    const results = await Promise.allSettled(
         files.map(file => uploadSingleFile({file, folder})),
     );
+    const uploadedKeys = results
+        .filter((result) => result.status === "fulfilled")
+        .map((result) => result.value);
+    const failures = results.filter((result) => result.status === "rejected");
+
+    if (failures.length) {
+        // Compensate successful siblings when one object in a batch fails.
+        await deleteMultipleFiles({ keys: uploadedKeys }).catch(async () => {
+            await enqueueOutboxEvent("s3.delete", { keys: uploadedKeys });
+        });
+        throw failures[0].reason;
+    }
+
+    return uploadedKeys;
 };
 
 export const getPresignedUrl = async ({key, expiresIn = 3600}) => {

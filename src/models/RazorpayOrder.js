@@ -68,6 +68,12 @@ const razorpayOrderSchema = new mongoose.Schema(
       default: "pending",
       index: true,
     },
+    // Timestamp acts as a lease so crashed webhook processors can be retried.
+    fulfillmentStartedAt: {
+      type: Date,
+      default: null,
+      index: true,
+    },
   },
   { timestamps: true }
 );

@@ -8,10 +8,12 @@ import Notification from "../models/Notification.js";
 import Interaction from "../models/Interaction.js";
 import logger from "../utils/logger.js";
 import { getPresignedUrls, uploadMultipleFiles, deleteMultipleFiles } from "../services/s3_Service.js";
-import { hashPassword, isValidPassword } from "../services/password.js";
+import { hashPassword, isValidPassword, validatePassword } from "../services/password.js";
 import useLocationService from "../services/location.js";
 import { generateToken } from "../utils/jwt.js";
 import { getProfileCompletion } from "../utils/profileCompletion.js";
+import { enqueueOutboxEvent } from "../services/outbox.js";
+import { setAuthCookie } from "../utils/cookie.js";
 
 const handleGetCount = async (profileId = null) => {
     const empty = { matchCount: 0, superLikeCount: 0, likeCount: 0, notificationCount: 0 };
@@ -60,11 +62,15 @@ export const getProfile = async (req, res) => {
         const profilePreferences = await Preferences.findOne({ userId: id }).lean();
 
         const signImages = await getPresignedUrls({ keys: userProfile?.images || [] });
-        const location = await useLocationService(userProfile?.location?.coordinates[1], userProfile?.location?.coordinates[0]);
+        // Do not couple profile reads to a third-party geocoder. The location
+        // endpoint can enrich/cache this data separately; profile reads stay fast.
+        const location = userProfile?.locationName
+            ? { status: true, data: { shortLocation: userProfile.locationName } }
+            : { status: false, data: null };
         const updatedProfile = { ...userProfile, images: signImages };
         let newLocation = {};
         if (location.status) newLocation = location.data;
-        const socket_token = generateToken({ id: user._id, role: "user", purpose: "socket" });
+        const socket_token = generateToken({ id: user._id, role: "user", purpose: "socket", authVersion: user.authVersion || 0 });
         const count = await handleGetCount(userProfile?._id);
         const completionPercentage = getProfileCompletion(updatedProfile);
         return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation, preferences: profilePreferences, count, socket_token, completionPercentage });
@@ -109,8 +115,15 @@ export const handleUpdateBasicDetails = async (req, res) => {
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $set: { userId: id, ...updateData } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
+
+        // Fix A6: asynchronously show whether profile email and auth email differ without blocking the profile save response.
+        if (updateData.email !== undefined) {
+            void User.findById(id).select("email").lean()
+                .then((authUser) => console.log({ userId: id, event: "profile_email_saved", authEmailExists: !!authUser?.email, tag: "A6" }))
+                .catch(() => console.log({ userId: id, event: "profile_email_saved", authEmailExists: null, tag: "A6" }));
+        }
 
         return sendRes(res, 200, true, "Basic details updated successfully", userProfile);
     } catch (error) {
@@ -145,7 +158,7 @@ export const handleUpdateWorkEducation = async (req, res) => {
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $set: { userId: id, ...updateData } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
 
         return sendRes(res, 200, true, "Work details updated successfully", userProfile);
@@ -174,7 +187,7 @@ export const handleUpdateInterests = async (req, res) => {
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $set: { userId: id, interests: cleanedInterests } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
 
         return sendRes(res, 200, true, "Interests updated successfully", userProfile);
@@ -211,7 +224,7 @@ export const handleDatingPreferences = async (req, res) => {
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $set: { userId: id, ...updateData } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
 
         return sendRes(res, 200, true, "Dating preferences updated successfully", userProfile);
@@ -246,7 +259,7 @@ export const handleLifeStyle = async (req, res) => {
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $set: { userId: id, ...updateData } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
         if (user?.profileStage !== "complete") user.profileStage = "prompts";
         await user.save();
@@ -277,13 +290,17 @@ export const handleUpdateLocation = async (req, res) => {
         if (lat < -90 || lat > 90) return sendRes(res, 400, false, "Invalid latitude");
         if (lng < -180 || lng > 180) return sendRes(res, 400, false, "Invalid longitude");
 
+        const location = await useLocationService(lat, lng);
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
-            { $set: { userId: id, location: { type: "Point", coordinates: [lng, lat] } } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { $set: {
+                userId: id,
+                location: { type: "Point", coordinates: [lng, lat] },
+                locationName: location.status ? location.data.shortLocation : null,
+            } },
+            { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
 
-        const location = await useLocationService(lat, lng);
         let newLocation = {};
         if(location.status) newLocation = location.data;
 
@@ -326,10 +343,15 @@ export const handleUpdatePrompts = async (req, res) => {
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $set: { userId: id, prompts: cleanedPrompts, status: "active" } },
-            { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+            { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
         if (user.profileStage !== "complete") user.profileStage = "complete";
         await user.save();
+        // The registration token is intentionally limited to onboarding. Once
+        // the profile is complete, issue a normal session for business APIs.
+        if (req.user?.purpose === "account_verification") {
+            setAuthCookie(res, generateToken({ id: user._id.toString(), role: "user", purpose: "grant_access", authVersion: user.authVersion || 0 }));
+        }
         return sendRes(res, 200, true, "Prompts updated successfully", userProfile);
     } catch (error) {
         logger.error(error);
@@ -348,14 +370,23 @@ export const handleUpdatePassword = async (req, res) => {
 
         const { password, newPassword } = req.body || {};
 
-        if (password === undefined || newPassword === undefined) return sendRes(res, 400, false, "Password and new password are required");
+        if (newPassword === undefined) return sendRes(res, 400, false, "New password is required");
 
         const isValidPass = isValidPassword(newPassword);
 
         if (!isValidPass) return sendRes(res, 400, false, "Strong password required");
 
-        const user = await User.findById(id).select("-password -otp -refreshToken");
+        const user = await User.findById(id).select("+password");
         if (!user) return sendRes(res, 404, false, "User not found");
+
+        // Registration sets the first password after phone verification; an
+        // existing credential always requires proof of the current password.
+        if (user.password && (!password || !(await validatePassword(password, user.password)))) {
+            return sendRes(res, 400, false, "Current password is incorrect");
+        }
+        if (!user.password && req.user?.purpose !== "account_verification") {
+            return sendRes(res, 400, false, "Current password is not configured");
+        }
 
         const hashPass = await hashPassword(newPassword);
 
@@ -363,7 +394,8 @@ export const handleUpdatePassword = async (req, res) => {
         if (user.profileStage !== "complete") user.profileStage = "gallery";
         await user.save();
 
-        return sendRes(res, 200, true, "Password updated successfully", user);
+        // Never return the credential document after changing its password.
+        return sendRes(res, 200, true, "Password updated successfully");
     } catch (error) {
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");
@@ -486,16 +518,24 @@ export const handlePreferences = async (req, res) => {
 // ============================================
 
 export const handleUploadProfileImages = async (req, res) => {
+    let uploadedKeys = [];
+    let profileCommitted = false;
     try {
         const { id } = req.user || {};
 
         if (!id) return sendRes(res, 401, false, "Authentication required");
 
-        const removeKeys = req.body?.removeKeys
-            ? JSON.parse(req.body.removeKeys)
-            : [];
+        let removeKeys = [];
+        try {
+            removeKeys = req.body?.removeKeys ? JSON.parse(req.body.removeKeys) : [];
+        } catch {
+            return sendRes(res, 400, false, "Invalid removeKeys");
+        }
 
         if (!Array.isArray(removeKeys)) {
+            return sendRes(res, 400, false, "Invalid removeKeys");
+        }
+        if (removeKeys.length > 6 || removeKeys.some((key) => typeof key !== "string")) {
             return sendRes(res, 400, false, "Invalid removeKeys");
         }
 
@@ -535,16 +575,14 @@ export const handleUploadProfileImages = async (req, res) => {
             );
         }
 
-        let newKeys = [];
-
         if (newFiles.length) {
-            newKeys = await uploadMultipleFiles({
+            uploadedKeys = await uploadMultipleFiles({
                 files: newFiles,
                 folder: `dating/profiles/${id}`,
             });
         }
 
-        const images = [...remainingImages, ...newKeys];
+        const images = [...remainingImages, ...uploadedKeys];
 
         const updatedProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
@@ -554,17 +592,19 @@ export const handleUploadProfileImages = async (req, res) => {
                 },
             },
             {
-                new: true,
+                returnDocument: "after",
                 upsert: true,
                 runValidators: false,
                 setDefaultsOnInsert: true,
             },
         );
+        profileCommitted = true;
 
         if (validRemoveKeys.length) {
-            await deleteMultipleFiles({
-                keys: validRemoveKeys,
-            });
+            // MongoDB now references the committed image list. Failed cleanup
+            // is logged for reconciliation and must not turn success into a
+            // retryable 500 that could duplicate the mutation.
+            await enqueueOutboxEvent("s3.delete", { keys: validRemoveKeys });
         }
 
         if (user.profileStage !== "complete") {
@@ -580,13 +620,21 @@ export const handleUploadProfileImages = async (req, res) => {
             true,
             "Profile images updated successfully",
             {
-                keys: newKeys,
+                keys: uploadedKeys,
                 removedKeys: validRemoveKeys,
                 profile: updatedProfile,
                 images: signImages,
             },
         );
     } catch (error) {
+        if (!profileCommitted && uploadedKeys.length) {
+            await deleteMultipleFiles({ keys: uploadedKeys }).catch((cleanupError) => {
+                logger.error({ error: cleanupError.message, keys: uploadedKeys }, "Failed to clean up uncommitted profile images");
+                enqueueOutboxEvent("s3.delete", { keys: uploadedKeys }).catch((queueError) => {
+                    logger.error({ error: queueError.message }, "Failed to enqueue image cleanup");
+                });
+            });
+        }
         logger.error(error);
         return sendRes(res, 500, false, "Internal server error");
     }
