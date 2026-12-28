@@ -65,9 +65,25 @@ const startServer = async () => {
   }
 };
 
-// Vercel imports this module as a request handler; only start a persistent
-// HTTP/Socket.IO listener when the file is launched directly with Node.
-export default app;
+// Vercel imports this module as a request handler. The persistent local server
+// startup below does not run in serverless functions, so connect MongoDB for
+// each cold start and reuse the cached connection on warm invocations.
+const vercelHandler = async (req, res) => {
+  if (req.url === "/health" || req.method === "OPTIONS") return app(req, res);
+  try {
+    await connectDB();
+    return app(req, res);
+  } catch (error) {
+    console.error("Vercel request database setup failed:", error?.message);
+    return res.status(503).json({
+      status: false,
+      message: "Database unavailable",
+      data: null,
+    });
+  }
+};
+
+export default vercelHandler;
 
 const launchedDirectly = process.argv[1]
   && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;

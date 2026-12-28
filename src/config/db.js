@@ -1,20 +1,30 @@
 import mongoose from "mongoose";
 import env from "./env.js";
 
+let connectionPromise;
+
 const connectDB = async () => {
-  try {
-    const connection = await mongoose.connect(env.MONGODB_URI);
+  if (mongoose.connection.readyState === 1) return mongoose;
+  if (mongoose.connection.readyState === 2 && connectionPromise) return connectionPromise;
+  // A warm serverless instance may have lost its idle connection after an earlier success.
+  if (mongoose.connection.readyState !== 2) connectionPromise = undefined;
+  if (connectionPromise) return connectionPromise;
 
-    console.log("=================================");
-    console.log("MongoDB Connected");
-    console.log(`Host     : ${connection.connection.host}`);
-    console.log(`Database : ${connection.connection.name}`);
-    console.log("=================================");
-  } catch (error) {
-    console.error("MongoDB connection failed:", error.message);
+  connectionPromise = mongoose.connect(env.MONGODB_URI)
+    .then((connection) => {
+      console.log("=================================");
+      console.log("MongoDB Connected");
+      console.log(`Host     : ${connection.connection.host}`);
+      console.log(`Database : ${connection.connection.name}`);
+      console.log("=================================");
+      return connection;
+    })
+    .catch((error) => {
+      connectionPromise = undefined;
+      throw error;
+    });
 
-    process.exit(1);
-  }
+  return connectionPromise;
 };
 
 export default connectDB;
