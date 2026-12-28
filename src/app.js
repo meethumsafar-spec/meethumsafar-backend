@@ -228,6 +228,23 @@ app.use(`${basePath}/premium`, premiumRoutes);
 app.use(`${basePath}/rz`, razorpayRoutes);
 app.use(`${basePath}/referral`, referralRoutes);
 
+// Vercel can dispatch the root Express function with the leading `/api`
+// function prefix removed. Keep the canonical `/api/v1` mounts above and
+// provide `/v1` aliases for that serverless request path.
+const vercelVisibleBasePath = "/v1";
+app.use(`${vercelVisibleBasePath}/auth`, userRoutes);
+app.use(`${vercelVisibleBasePath}/user/profile`, userProfileRoutes);
+app.use(`${vercelVisibleBasePath}/interactions`, interactionRoutes);
+app.use(`${vercelVisibleBasePath}/matches`, matchRoutes);
+app.use(`${vercelVisibleBasePath}/chat`, chatRoutes);
+app.use(`${vercelVisibleBasePath}/app`, appRoutes);
+app.use(`${vercelVisibleBasePath}/help`, helpRoutes);
+app.use(`${vercelVisibleBasePath}/notifications`, notificationRoutes);
+app.use(`${vercelVisibleBasePath}/profile-block`, blockProfileRoutes);
+app.use(`${vercelVisibleBasePath}/premium`, premiumRoutes);
+app.use(`${vercelVisibleBasePath}/rz`, razorpayRoutes);
+app.use(`${vercelVisibleBasePath}/referral`, referralRoutes);
+
 // React build folder
 const reactBuildPath = path.join(__dirname, "react-app");
 
