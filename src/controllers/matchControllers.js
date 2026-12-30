@@ -4,7 +4,7 @@ import Chat from "../models/Chat.js";
 import Match from "../models/Match.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
-import { getPresignedUrl } from "../services/s3_Service.js";
+import { getPresignedUrl, getProfileImageUrls } from "../services/s3_Service.js";
 
 const getLatestChatThreadId = async (matchId) => {
     const chatThread = await ChatThread.findOne({ matchId }).sort({ createdAt: -1 }).lean();
@@ -31,7 +31,7 @@ export const getMatches = async (req, res) => {
             matchQuery._id = { $lt: cursor };
         }
 
-        const matches = await Match.find(matchQuery).sort({ _id: -1 }).limit(limit + 1).populate("userOneId", "_id userId fullName images profileVerified gender dob").populate("userTwoId", "_id userId fullName images profileVerified gender dob").lean();
+        const matches = await Match.find(matchQuery).sort({ _id: -1 }).limit(limit + 1).populate("userOneId", "_id userId fullName images imageVariants profileVerified gender dob").populate("userTwoId", "_id userId fullName images imageVariants profileVerified gender dob").lean();
         const hasMore = matches.length > limit;
         const results = hasMore ? matches.slice(0, limit) : matches;
 
@@ -44,8 +44,17 @@ export const getMatches = async (req, res) => {
         const formattedMatches = await Promise.all(results.map(async (match) => {
             const userOne = match.userOneId;
             const userTwo = match.userTwoId;
-            const userOneAvatar = userOne?.images?.[0] ? await getPresignedUrl({ key: userOne.images[0] }) : null;
-            const userTwoAvatar = userTwo?.images?.[0] ? await getPresignedUrl({ key: userTwo.images[0] }) : null;
+            const [userOneImage] = userOne?.images?.[0]
+                ? await getProfileImageUrls({ keys: [userOne.images[0]], imageVariants: userOne.imageVariants || [] })
+                : [];
+            const [userTwoImage] = userTwo?.images?.[0]
+                ? await getProfileImageUrls({ keys: [userTwo.images[0]], imageVariants: userTwo.imageVariants || [] })
+                : [];
+            const userOneAvatar = userOneImage?.cardUrl || userOneImage?.url || null;
+            const userTwoAvatar = userTwoImage?.cardUrl || userTwoImage?.url || null;
+            // Legacy original-only avatar lookup retained for rollback/reference.
+            // const userOneAvatar = userOne?.images?.[0] ? await getPresignedUrl({ key: userOne.images[0] }) : null;
+            // const userTwoAvatar = userTwo?.images?.[0] ? await getPresignedUrl({ key: userTwo.images[0] }) : null;
 
             return {
                 ...match,

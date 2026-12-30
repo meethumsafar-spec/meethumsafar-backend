@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import path from "path";
+import sharp from "sharp";
 import {
     PutObjectCommand,
     GetObjectCommand,
@@ -34,6 +35,84 @@ export const uploadSingleFile = async ({file, folder = "uploads"}) => {
     );
 
     return key;
+};
+
+// Profile image variants use deterministic derived keys; originals stay intact.
+// Stable original keys let
+// the mobile app use the S3 key as its image-cache key even as URLs rotate.
+export const getProfileImageVariantKeys = (originalKey) => ({
+    originalKey,
+    thumbKey: `variants/${originalKey}/thumb.webp`,
+    cardKey: `variants/${originalKey}/card.webp`,
+});
+
+const createProfileImageVariant = async (buffer, width) => sharp(buffer, {
+    failOn: "error",
+    limitInputPixels: 40_000_000,
+})
+    // Respect EXIF orientation and strip metadata, including embedded GPS.
+    .rotate()
+    .resize({ width, withoutEnlargement: true })
+    .webp({ quality: 78 })
+    .toBuffer();
+
+const uploadBuffer = async ({ key, buffer, contentType }) => s3Client.send(
+    new PutObjectCommand({
+        Bucket: BUCKET_NAME,
+        Key: key,
+        Body: buffer,
+        ContentType: contentType,
+    }),
+);
+
+// This profile-only path preserves original uploads while adding compact
+// derivatives. Chat media continues to use the existing upload helpers below.
+export const uploadProfileImages = async ({ files, folder }) => {
+    if (!files?.length) throw new Error("Files are required");
+
+    const uploadedKeys = [];
+    for (const file of files) {
+        const originalKey = createKey(folder, file.originalname);
+        const variantKeys = getProfileImageVariantKeys(originalKey);
+        try {
+            const [thumb, card] = await Promise.all([
+                createProfileImageVariant(file.buffer, 200),
+                createProfileImageVariant(file.buffer, 720),
+            ]);
+
+            const uploads = await Promise.allSettled([
+                uploadBuffer({ key: originalKey, buffer: file.buffer, contentType: file.mimetype }),
+                uploadBuffer({ key: variantKeys.thumbKey, buffer: thumb, contentType: "image/webp" }),
+                uploadBuffer({ key: variantKeys.cardKey, buffer: card, contentType: "image/webp" }),
+            ]);
+            const failedUpload = uploads.find((result) => result.status === "rejected");
+            if (failedUpload) throw failedUpload.reason;
+            uploadedKeys.push(originalKey);
+        } catch (error) {
+            // A failed batch can leave a subset of the three objects in S3.
+            await deleteMultipleFiles({ keys: [...uploadedKeys, originalKey] }).catch(() => {});
+            throw error;
+        }
+    }
+    return uploadedKeys;
+};
+
+// Used by the restart-safe backfill. Variant keys are deterministic, so a
+// rerun after an interrupted S3 write safely overwrites the same objects.
+export const ensureProfileImageVariants = async (originalKey) => {
+    const response = await s3Client.send(new GetObjectCommand({ Bucket: BUCKET_NAME, Key: originalKey }));
+    const original = Buffer.from(await response.Body.transformToByteArray());
+    const [thumb, card] = await Promise.all([
+        createProfileImageVariant(original, 200),
+        createProfileImageVariant(original, 720),
+    ]);
+    const keys = getProfileImageVariantKeys(originalKey);
+
+    await Promise.all([
+        uploadBuffer({ key: keys.thumbKey, buffer: thumb, contentType: "image/webp" }),
+        uploadBuffer({ key: keys.cardKey, buffer: card, contentType: "image/webp" }),
+    ]);
+    return keys;
 };
 
 export const uploadMultipleFiles = async ({files, folder = "uploads"}) => {
@@ -80,6 +159,28 @@ export const getPresignedUrls = async ({ keys, expiresIn = 3600 }) => {
     );
 };
 
+// Return card-sized `url` for existing clients while also exposing the thumb
+// and original choices. Images without a completed backfill use the original.
+export const getProfileImageUrls = async ({ keys = [], imageVariants = [], expiresIn = 3600 }) => {
+    if (!keys.length) return [];
+    const variantsByOriginal = new Map(imageVariants.map((item) => [item.originalKey, item]));
+
+    return Promise.all(keys.map(async (key) => {
+        const variants = variantsByOriginal.get(key);
+        if (!variants?.cardKey || !variants?.thumbKey) {
+            const originalUrl = await getPresignedUrl({ key, expiresIn });
+            return { key, url: originalUrl, originalUrl, cardUrl: originalUrl, thumbnailUrl: originalUrl };
+        }
+
+        const [originalUrl, cardUrl, thumbnailUrl] = await Promise.all([
+            getPresignedUrl({ key, expiresIn }),
+            getPresignedUrl({ key: variants.cardKey, expiresIn }),
+            getPresignedUrl({ key: variants.thumbKey, expiresIn }),
+        ]);
+        return { key, url: cardUrl, originalUrl, cardUrl, thumbnailUrl };
+    }));
+};
+
 export const deleteFile = async ({key}) => {
     if (!key) return false;
 
@@ -96,8 +197,18 @@ export const deleteFile = async ({key}) => {
 export const deleteMultipleFiles = async ({keys}) => {
     if (!keys?.length) return false;
 
+    // Deleting a profile original also removes its optional generated variants.
+    const allKeys = new Set(keys);
+    for (const key of keys) {
+        if (key.startsWith("dating/profiles/")) {
+            const variants = getProfileImageVariantKeys(key);
+            allKeys.add(variants.thumbKey);
+            allKeys.add(variants.cardKey);
+        }
+    }
+
     await Promise.all(
-        keys.map(key => deleteFile({key})),
+        [...allKeys].map(key => deleteFile({key})),
     );
 
     return true;

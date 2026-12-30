@@ -7,7 +7,7 @@ import Match from "../models/Match.js";
 import Notification from "../models/Notification.js";
 import Interaction from "../models/Interaction.js";
 import logger from "../utils/logger.js";
-import { getPresignedUrls, uploadMultipleFiles, deleteMultipleFiles } from "../services/s3_Service.js";
+import { getPresignedUrls, getProfileImageUrls, uploadMultipleFiles, uploadProfileImages, getProfileImageVariantKeys, deleteMultipleFiles } from "../services/s3_Service.js";
 import { hashPassword, isValidPassword, validatePassword } from "../services/password.js";
 import useLocationService from "../services/location.js";
 import { generateToken } from "../utils/jwt.js";
@@ -61,7 +61,13 @@ export const getProfile = async (req, res) => {
         const userProfile = await UserProfile.findOne({ userId: id }).lean();
         const profilePreferences = await Preferences.findOne({ userId: id }).lean();
 
-        const signImages = await getPresignedUrls({ keys: userProfile?.images || [] });
+        // New profiles get compact card/thumb URLs; unmigrated images safely use originals.
+        const signImages = await getProfileImageUrls({
+            keys: userProfile?.images || [],
+            imageVariants: userProfile?.imageVariants || [],
+        });
+        // Legacy response path kept in comments for rollback/reference.
+        // const signImages = await getPresignedUrls({ keys: userProfile?.images || [] });
         // Do not couple profile reads to a third-party geocoder. The location
         // endpoint can enrich/cache this data separately; profile reads stay fast.
         const location = userProfile?.locationName
@@ -576,19 +582,27 @@ export const handleUploadProfileImages = async (req, res) => {
         }
 
         if (newFiles.length) {
-            uploadedKeys = await uploadMultipleFiles({
+            // Keep the generic upload path available for rollback; profile uploads
+            // now generate thumb/card WebP derivatives while retaining originals.
+            uploadedKeys = await uploadProfileImages({
                 files: newFiles,
                 folder: `dating/profiles/${id}`,
             });
+            // Legacy original-only upload: uploadMultipleFiles(...)
         }
 
         const images = [...remainingImages, ...uploadedKeys];
+        const imageVariants = [
+            ...(userProfile?.imageVariants || []).filter((variant) => remainingImages.includes(variant.originalKey)),
+            ...uploadedKeys.map(getProfileImageVariantKeys),
+        ];
 
         const updatedProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             {
                 $set: {
                     images,
+                    imageVariants,
                 },
             },
             {
@@ -612,7 +626,9 @@ export const handleUploadProfileImages = async (req, res) => {
             await user.save();
         }
 
-        const signImages = await getPresignedUrls({ keys: images });
+        const signImages = await getProfileImageUrls({ keys: images, imageVariants });
+        // Legacy original-only URL generation retained for rollback/reference.
+        // const signImages = await getPresignedUrls({ keys: images });
 
         return sendRes(
             res,

@@ -19,6 +19,17 @@ const promptSchema = new mongoose.Schema(
   }
 );
 
+// Keep legacy `images` as original S3 key strings. This separate map records
+// generated derivative keys so reads and backfills remain backward-compatible.
+const imageVariantSchema = new mongoose.Schema(
+  {
+    originalKey: { type: String, required: true },
+    thumbKey: { type: String, required: true },
+    cardKey: { type: String, required: true },
+  },
+  { _id: false },
+);
+
 const profileSchema = new mongoose.Schema(
   {
     userId: {
@@ -31,6 +42,12 @@ const profileSchema = new mongoose.Schema(
 
     images: {
       type: [String],
+      default: [],
+    },
+
+    // Mongoose would otherwise drop variant-key metadata written by the API.
+    imageVariants: {
+      type: [imageVariantSchema],
       default: [],
     },
 

@@ -84,6 +84,27 @@ Mongoose models present: `User`, `Profile`, `Preferences`, `Interaction`, `Match
 - Nominatim/location lookup is present in app controller/service code. `/location/geo` is public and should be considered an externally callable integration endpoint subject to its own service limits.
 - Socket.IO authenticates a `socket` purpose token and checks active account, `authVersion`, and blocked token. Rooms/presence are associated with users/profiles. Outbox events deliver chat/match/notification updates.
 
+## Performance priority: profile image delivery
+
+| Priority | What the audit shows | Why it feels slow | Fix |
+| --- | --- | --- | --- |
+| 1 | Profile image keys remain original S3 key strings. New profile uploads also create `thumb` (200 px wide) and `card` (720 px wide) WebP objects, and the profile schema stores their keys in `imageVariants`. API image objects keep a stable `key`, return a card URL as `url`, expose `thumbnailUrl`/`cardUrl`, and fall back to the original until variants exist. | Card responses can use much smaller files. S3 presigned URLs still rotate, so the mobile image cache should use the stable S3 key as its cache key. The repository does not include the React Native app, and existing profiles need the backfill before they benefit. | Run `npm run images:backfill -- --limit=5` for an initial small batch and inspect it. Each run reports `lastProfileId`; continue with `--after-id=<lastProfileId>`. Missing S3 originals are warned and preserved in MongoDB so they do not block later batches. In React Native, use a caching image component such as `expo-image` with the S3 key as `cacheKey`, use card/thumb variants by context, and prefetch the next 3–5 cards. CDN delivery can be added later. |
+
+### Evidence and implementation notes
+
+- `src/middleware/upload.js` still caps profile uploads at 5 MB each and 6 files per request.
+- `src/controllers/userProfileController.js` uses the profile-specific upload path while retaining the existing generic S3 upload helper for other media. It keeps originals in `Profile.images` and stores derivative keys in `Profile.imageVariants`.
+- `src/services/s3_Service.js` auto-orients source images with Sharp, emits 200 px and 720 px WebP variants at quality 78, and strips metadata from the derivatives. Original objects are retained.
+- `src/controllers/appControllers.js`, `src/controllers/guestDiscoveryController.js`, profile reads, match lists, notifications, and socket events return the card variant when available and fall back to the original. The returned `key` is stable for use as the React Native image cache key.
+- `scripts/backfillProfileImageVariants.js` defaults to five incomplete profiles per run, uses deterministic variant keys, and skips completed mappings so it can be stopped and rerun. Missing S3 originals are counted separately and left unchanged; transient/provider/database failures keep the checkpoint before the affected profile. The script has not been run against a database in this review. Prefetching the next 3–5 cards remains mobile-client work; the mobile project is not in this repository.
+
+### Suggested rollout
+
+1. Run the backfill for a small batch and manually verify image orientation, dimensions, quality, and fallback behavior.
+2. Continue with the returned checkpoint: `npm run images:backfill -- --limit=5 --after-id=<lastProfileId>`. After validation, `--limit=0` processes all remaining profiles after that checkpoint while still using a bounded Mongo cursor batch size.
+3. Update the React Native image component to use the stable S3 key as `cacheKey`, select thumbnail/card variants by context, and prefetch the next 3–5 cards.
+4. Measure representative image bytes and card image load latency before and after rollout. CDN work is optional follow-up.
+
 ## Security and reliability controls visible in source
 
 - Helmet, CORS allowlist, request throttling, cookie auth, purpose-specific token guards, password hashing, OTP hashing, account lockout, token revocation, upload MIME/size/count constraints, upload concurrency cap, webhook raw body, and durable outbox retries are implemented.

@@ -3,7 +3,7 @@ import Profile from "../models/profileSchema.js";
 import User from "../models/User.js";
 import sendRes from "../utils/sendRes.js";
 import { calculateAge, formatDistance } from "../utils/helper.js";
-import { getPresignedUrls } from "../services/s3_Service.js";
+import { getPresignedUrls, getProfileImageUrls } from "../services/s3_Service.js";
 import {
   getGuestRemaining,
   getOrCreateGuestSession,
@@ -110,7 +110,11 @@ export const discoverGuestProfiles = async (req, res) => {
       gender: profile.gender,
       profession: profile.profession || null,
       interests: profile.interests || [],
-      images: profile.images?.length ? await getPresignedUrls({ keys: profile.images }) : [],
+      images: profile.images?.length
+        ? await getProfileImageUrls({ keys: profile.images, imageVariants: profile.imageVariants || [] })
+        : [],
+      // Legacy original-only URL path retained for rollback/reference.
+      // images: profile.images?.length ? await getPresignedUrls({ keys: profile.images }) : [],
       distance: Number((Number(profile.distanceMeters || 0) / 1000).toFixed(1)),
       display_distance: formatDistance(Number(profile.distanceMeters || 0) / 1000),
     })));

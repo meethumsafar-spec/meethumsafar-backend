@@ -10,7 +10,7 @@ import logger from "../utils/logger.js";
 import axios from "axios";
 import { sendSms } from "../services/twilioService.js";
 import { calculateAge, formatDistance } from "../utils/helper.js";
-import { getPresignedUrl, getPresignedUrls } from "../services/s3_Service.js";
+import { getPresignedUrl, getPresignedUrls, getProfileImageUrls } from "../services/s3_Service.js";
 import { getBlockedProfileIds } from "../utils/blockHelper.js";
 import env from "../config/env.js";
 
@@ -252,6 +252,7 @@ export const handleGetProfiles_v2 = async (req, res) => {
           _id: 1,
           userId: 1,
           images: 1,
+          imageVariants: 1,
           fullName: 1,
           dob: 1,
           gender: 1,
@@ -290,8 +291,10 @@ export const handleGetProfiles_v2 = async (req, res) => {
     const formattedProfiles = await Promise.all(
       profiles.map(async (profile) => {
         const images = Array.isArray(profile.images) && profile.images.length > 0
-          ? await getPresignedUrls({ keys: profile.images })
+          ? await getProfileImageUrls({ keys: profile.images, imageVariants: profile.imageVariants || [] })
           : [];
+        // Legacy original-only URL path retained for rollback/reference.
+        // const images = await getPresignedUrls({ keys: profile.images });
 
         const distanceVal = Number(profile.distance || 0);
         const age = profile.dob ? calculateAge(profile.dob) : null;
@@ -635,6 +638,7 @@ export const handleGetProfiles = async (req, res) => {
           _id: 1,
           userId: 1,
           images: 1,
+          imageVariants: 1,
           fullName: 1,
           dob: 1,
           gender: 1,
@@ -673,8 +677,10 @@ export const handleGetProfiles = async (req, res) => {
     const formattedProfiles = await Promise.all(
       profiles.map(async (profile) => {
         const images = Array.isArray(profile.images) && profile.images.length > 0
-          ? await getPresignedUrls({ keys: profile.images })
+          ? await getProfileImageUrls({ keys: profile.images, imageVariants: profile.imageVariants || [] })
           : [];
+        // Legacy original-only URL path retained for rollback/reference.
+        // const images = await getPresignedUrls({ keys: profile.images });
 
         const distanceVal = Number(profile.distance || 0);
         const age = profile.dob ? calculateAge(profile.dob) : null;
@@ -809,6 +815,7 @@ export const handleGetSingleProfile_ = async (req, res) => {
         $project: {
           userId: 1,
           images: 1,
+          imageVariants: 1,
           fullName: 1,
           about: 1,
           dob: 1,
@@ -836,8 +843,10 @@ export const handleGetSingleProfile_ = async (req, res) => {
     }
 
     const images = Array.isArray(profile.images)
-      ? await getPresignedUrls({ keys: profile.images })
+      ? await getProfileImageUrls({ keys: profile.images, imageVariants: profile.imageVariants || [] })
       : [];
+    // Legacy original-only URL path retained for rollback/reference.
+    // const images = await getPresignedUrls({ keys: profile.images });
 
     const distance = Number(profile.distance || 0);
 
@@ -1018,6 +1027,7 @@ export const handleGetSingleProfile = async (req, res) => {
         $project: {
           userId: 1,
           images: 1,
+          imageVariants: 1,
           fullName: 1,
           about: 1,
           dob: 1,
@@ -1089,8 +1099,10 @@ export const handleGetSingleProfile = async (req, res) => {
     });
 
     const images = Array.isArray(profile.images)
-      ? await getPresignedUrls({ keys: profile.images })
+      ? await getProfileImageUrls({ keys: profile.images, imageVariants: profile.imageVariants || [] })
       : [];
+    // Legacy original-only URL path retained for rollback/reference.
+    // const images = await getPresignedUrls({ keys: profile.images });
 
     const distance = Number(profile.distance || 0);
 
@@ -1364,6 +1376,7 @@ export const handleNearbyProfiles = async (req, res) => {
           _id: 1,
           fullName: 1,
           images: 1,
+          imageVariants: 1,
           online: {
             $and: [
               { $ne: ["$user.socketId", null] },
@@ -1394,7 +1407,13 @@ export const handleNearbyProfiles = async (req, res) => {
         let profileImage = null;
 
         if (firstImage) {
-          profileImage = await getPresignedUrl({ key: firstImage });
+          const [image] = await getProfileImageUrls({
+            keys: [firstImage],
+            imageVariants: item.imageVariants || [],
+          });
+          profileImage = image?.cardUrl || image?.url || null;
+          // Legacy fallback retained for rollback/reference.
+          // profileImage = await getPresignedUrl({ key: firstImage });
         }
 
         return {
@@ -1604,8 +1623,10 @@ export const handleGetMyLikes = async (req, res) => {
         const user = item.user || {};
 
         const images = Array.isArray(profile.images) && profile.images.length > 0
-          ? await getPresignedUrls({ keys: profile.images })
+          ? await getProfileImageUrls({ keys: profile.images, imageVariants: profile.imageVariants || [] })
           : [];
+        // Legacy original-only URL path retained for rollback/reference.
+        // const images = await getPresignedUrls({ keys: profile.images });
 
         const age = profile.dob ? calculateAge(profile.dob) : null;
         const isOnline = user.lastActiveAt ? new Date(user.lastActiveAt) >= onlineSince : false;
@@ -1788,8 +1809,10 @@ export const handleGetDislikedProfiles = async (req, res) => {
         const user = item.user || {};
 
         const images = Array.isArray(profile.images) && profile.images.length > 0
-          ? await getPresignedUrls({ keys: profile.images })
+          ? await getProfileImageUrls({ keys: profile.images, imageVariants: profile.imageVariants || [] })
           : [];
+        // Legacy original-only URL path retained for rollback/reference.
+        // const images = await getPresignedUrls({ keys: profile.images });
 
         const age = profile.dob ? calculateAge(profile.dob) : null;
         const isOnline = user.lastActiveAt ? new Date(user.lastActiveAt) >= onlineSince : false;
@@ -1999,8 +2022,10 @@ export const handleGetSuperLikes = async (req, res) => {
         const user = item.user || {};
 
         const images = Array.isArray(profile.images) && profile.images.length > 0
-          ? await getPresignedUrls({ keys: profile.images })
+          ? await getProfileImageUrls({ keys: profile.images, imageVariants: profile.imageVariants || [] })
           : [];
+        // Legacy original-only URL path retained for rollback/reference.
+        // const images = await getPresignedUrls({ keys: profile.images });
 
         const age = profile.dob ? calculateAge(profile.dob) : null;
         const isOnline = user.lastActiveAt ? new Date(user.lastActiveAt) >= onlineSince : false;

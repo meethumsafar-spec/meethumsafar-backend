@@ -6,7 +6,7 @@ import Match from "../models/Match.js";
 import Profile from "../models/profileSchema.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
-import { getPresignedUrl, getPresignedUrls, uploadMultipleFiles } from "../services/s3_Service.js";
+import { getPresignedUrl, getPresignedUrls, getProfileImageUrls, uploadMultipleFiles } from "../services/s3_Service.js";
 import { sendChatNotification, sendEditMessageEvent } from "../sockets/sendChatNotification.js";
 import { enqueueOutboxEvent } from "../services/outbox.js";
 
@@ -99,7 +99,7 @@ export const handleGetChatThreads = async (req, res) => {
                 participantId.toString() !== profile._id.toString()))
             .filter(Boolean);
         const opponentProfiles = await Profile.find({ _id: { $in: opponentIds } })
-                .select("_id userId fullName images profileVerified")
+                .select("_id userId fullName images imageVariants profileVerified")
                 .lean();
         const profileById = new Map(opponentProfiles.map((item) => [String(item._id), item]));
 
@@ -107,9 +107,16 @@ export const handleGetChatThreads = async (req, res) => {
             const opponent = thread.participants.find((participantId) =>
                 participantId.toString() !== profile._id.toString());
             const opponentProfile = opponent && profileById.get(String(opponent));
-            const avatar = opponentProfile?.images?.[0]
-                ? await getPresignedUrl({ key: opponentProfile.images[0] })
-                : null;
+            let avatar = null;
+            if (opponentProfile?.images?.[0]) {
+                const [image] = await getProfileImageUrls({
+                    keys: [opponentProfile.images[0]],
+                    imageVariants: opponentProfile.imageVariants || [],
+                });
+                avatar = image?.cardUrl || image?.url || null;
+                // Legacy original-only avatar URL retained for rollback/reference.
+                // avatar = await getPresignedUrl({ key: opponentProfile.images[0] });
+            }
 
             return {
                 _id: thread._id,

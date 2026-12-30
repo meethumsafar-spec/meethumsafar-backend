@@ -6,7 +6,7 @@ import Profile from "../models/profileSchema.js";
 import User from "../models/User.js";
 import { deleteMultipleFiles } from "../services/s3_Service.js";
 import { handleOtpSend } from "../services/twilioService.js";
-import { getPresignedUrl } from "../services/s3_Service.js";
+import { getPresignedUrl, getProfileImageUrls } from "../services/s3_Service.js";
 import { calculateAge } from "../utils/helper.js";
 import logger from "../utils/logger.js";
 // Fix A1: validate pending OTP events against the stored digest, with legacy plaintext compatibility.
@@ -55,10 +55,15 @@ const deliver = async (event, io) => {
 
   if (["chat.new", "chat.edit", "match.new"].includes(event.type)) {
     const sender = await Profile.findById(payload.senderProfileId)
-      .select("_id fullName images dob profileVerified")
+      .select("_id fullName images imageVariants dob profileVerified")
       .lean();
     if (!sender) throw new Error("Outbox sender profile not found");
-    const avatar = sender.images?.[0] ? await getPresignedUrl({ key: sender.images[0] }) : null;
+    const [avatarImage] = sender.images?.[0]
+      ? await getProfileImageUrls({ keys: [sender.images[0]], imageVariants: sender.imageVariants || [] })
+      : [];
+    const avatar = avatarImage?.cardUrl || avatarImage?.url || null;
+    // Legacy original-only avatar URL retained for rollback/reference.
+    // const avatar = sender.images?.[0] ? await getPresignedUrl({ key: sender.images[0] }) : null;
     const common = {
       id: String(sender._id),
       fullName: sender.fullName || "",

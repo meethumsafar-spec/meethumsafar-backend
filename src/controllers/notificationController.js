@@ -3,7 +3,7 @@ import Profile from "../models/profileSchema.js";
 import Notification, { NotificationTypes } from "../models/Notification.js";
 import sendRes from "../utils/sendRes.js";
 import logger from "../utils/logger.js";
-import { getPresignedUrl } from "../services/s3_Service.js";
+import { getPresignedUrl, getProfileImageUrls } from "../services/s3_Service.js";
 import { getTimeAgo } from "../utils/helper.js";
 
 /**
@@ -66,7 +66,7 @@ export const handleGetNotifications = async (req, res) => {
 
         // Fetch limit + 1 items to check if there are more pages
         const notifications = await Notification.find(query)
-            .populate("sender", "fullName images profileVerified")
+            .populate("sender", "fullName images imageVariants profileVerified")
             .sort({ createdAt: -1 })
             .lean()
             .limit(parsedLimit + 1);
@@ -94,7 +94,13 @@ export const handleGetNotifications = async (req, res) => {
 
                 if (notif.sender && Array.isArray(notif.sender.images) && notif.sender.images.length > 0) {
                     const firstImageKey = notif.sender.images[0];
-                    avatarUrl = await getPresignedUrl({ key: firstImageKey });
+                    const [image] = await getProfileImageUrls({
+                        keys: [firstImageKey],
+                        imageVariants: notif.sender.imageVariants || [],
+                    });
+                    avatarUrl = image?.cardUrl || image?.url || null;
+                    // Legacy original-only avatar URL retained for rollback/reference.
+                    // avatarUrl = await getPresignedUrl({ key: firstImageKey });
                 }
 
                 return {

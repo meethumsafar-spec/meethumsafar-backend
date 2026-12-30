@@ -1,7 +1,7 @@
 import { getIOFromReq } from "../utils/getIoFromReq.js";
 import logger from "../utils/logger.js";
 import Profile from "../models/profileSchema.js";
-import { getPresignedUrl } from "../services/s3_Service.js";
+import { getPresignedUrl, getProfileImageUrls } from "../services/s3_Service.js";
 import { calculateAge } from "../utils/helper.js";
 
 const NOTIFICATION_TYPES = {
@@ -255,7 +255,12 @@ export const sendNewMatch_Event = async ({ req = null, userId = null, matchId = 
             return false;
         }
 
-        const avatar = await getPresignedUrl({ key: profile.images[0] });
+        const [avatarImage] = profile.images?.[0]
+            ? await getProfileImageUrls({ keys: [profile.images[0]], imageVariants: profile.imageVariants || [] })
+            : [];
+        const avatar = avatarImage?.cardUrl || avatarImage?.url || null;
+        // Legacy original-only avatar URL retained for rollback/reference.
+        // const avatar = await getPresignedUrl({ key: profile.images[0] });
 
         const io = getIOFromReq(req);
         if (!io) {
