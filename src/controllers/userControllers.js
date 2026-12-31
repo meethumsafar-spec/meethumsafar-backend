@@ -16,7 +16,10 @@ import BlockedToken from "../models/BlockedToken.js";
 import { isValidEmail, isValidPhoneNumber } from "../validations/phone.js";
 import { hashPassword, isValidPassword, validatePassword } from "../services/password.js";
 import { getIOFromReq } from "../utils/getIoFromReq.js";
-import { enqueueOutboxEvent } from "../services/outbox.js";
+// Former direct outbox import retained for reference; OTP callers now use the deployment-aware delivery helper.
+// import { enqueueOutboxEvent } from "../services/outbox.js";
+import { enqueueOtpDelivery } from "../services/otpDelivery.js";
+import Profile from "../models/profileSchema.js";
 // Fix B3: track per-user password failures without adding a Redis dependency.
 import { isLocked, recordFailure, reset as resetLoginFailures } from "../services/lockout.js";
 
@@ -140,7 +143,9 @@ export const initRegistration = async (req, res) => {
     );
     // Fix E1: report a concurrent account-state transition instead of dereferencing a null update result.
     if (!newUser) return sendRes(res, 409, false, "ACCOUNT_STATE_CHANGED", { hint: "retry_registration" });
-    await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    // Former queue-only Vercel delivery retained for persistent-server rollback:
+    // await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    await enqueueOtpDelivery(phone, code);
 
     /*
     |--------------------------------------------------------------------------
@@ -552,7 +557,9 @@ export const resendPhoneOtp = async (req, res) => {
     user.otp = { codeHash: hashOtp(code), expiresAt, attempts: 0 };
 
     await user.save();
-    await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    // Former queue-only Vercel delivery retained for persistent-server rollback:
+    // await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    await enqueueOtpDelivery(phone, code);
 
     /*
     |--------------------------------------------------------------------------
@@ -597,6 +604,63 @@ export const resendPhoneOtp = async (req, res) => {
       false,
       error.message
     );
+  }
+};
+
+// Clear the temporary verification cookie when the user chooses another phone.
+// Keep the unverified account row so a later retry can reuse it safely.
+export const cancelRegistration = async (req, res) => {
+  const { id, purpose } = req.user || {};
+  if (!id || purpose !== "account_verification") {
+    return sendRes(res, 401, false, "Valid registration session required");
+  }
+  removeAuthCookie(res);
+  return sendRes(res, 200, true, "Registration session cleared");
+};
+
+// Exchange the temporary registration token for a normal app session only
+// after all required signup fields and photos are present.
+export const completeRegistration = async (req, res) => {
+  try {
+    const { id, purpose } = req.user || {};
+    if (!id || purpose !== "account_verification") {
+      return sendRes(res, 401, false, "Valid registration session required");
+    }
+
+    const user = await User.findById(id).select("status isPhoneVerified profileStage authVersion +password");
+    if (!user || user.status !== "active") {
+      return sendRes(res, 403, false, "User account is not active");
+    }
+    if (!user.isPhoneVerified) {
+      return sendRes(res, 403, false, "Verify your phone number before completing signup");
+    }
+    if (!user.password) {
+      return sendRes(res, 409, false, "Set a password before completing signup");
+    }
+    if (!["gallery", "personal-info", "prompts"].includes(user.profileStage)) {
+      return sendRes(res, 409, false, "Finish the required signup steps before continuing");
+    }
+
+    const profile = await Profile.findOne({ userId: id }).select("fullName dob gender images").lean();
+    if (!profile?.fullName || !profile?.dob || !profile?.gender || (profile.images?.length || 0) < 2) {
+      return sendRes(res, 409, false, "Add your name, date of birth, two photos, and gender before continuing");
+    }
+
+    user.profileStage = "complete";
+    user.lastLoginAt = new Date();
+    await user.save();
+
+    const accessToken = generateToken({
+      id: user._id.toString(),
+      role: "user",
+      purpose: "grant_access",
+      authVersion: user.authVersion || 0,
+    });
+    setAuthCookie(res, accessToken);
+    return sendRes(res, 200, true, "Signup completed");
+  } catch (error) {
+    logger.error(error);
+    return sendRes(res, 500, false, "Unable to complete signup");
   }
 };
 
@@ -723,7 +787,9 @@ export const signInUsingOtp = async (req, res) => {
     user.otp = { codeHash: hashOtp(code), expiresAt, attempts: 0 };
 
     await user.save();
-    await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    // Former queue-only Vercel delivery retained for persistent-server rollback:
+    // await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    await enqueueOtpDelivery(phone, code);
 
     // [DEPRECATED C2] Legacy shared phone_verification purpose remains accepted for already-issued sessions.
     /* const token = generateToken({ id: user._id.toString(), role: "user", purpose: "phone_verification", authVersion: user.authVersion || 0 }); */
@@ -864,7 +930,9 @@ export const forgotPasswordPhone = async (req, res) => {
     user.otp = { codeHash: hashOtp(code), expiresAt, attempts: 0 };
 
     await user.save();
-    await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    // Former queue-only Vercel delivery retained for persistent-server rollback:
+    // await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    await enqueueOtpDelivery(phone, code);
 
     // [DEPRECATED C2] Existing forgot-password OTP sessions used the shared phone_verification purpose.
     /* const token = generateToken({ id: user._id.toString(), role: "user", purpose: "phone_verification", authVersion: user.authVersion || 0 }); */

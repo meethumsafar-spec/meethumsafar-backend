@@ -1,5 +1,5 @@
 import express from "express";
-import { initRegistration, verifyPhoneOtp, resendPhoneOtp, logout, signInUsingOtp, SignInVerifyPhoneOtp, signIn, forgotPasswordPhone, forgotPasswordPhoneVerify, forgotPasswordUpdate, handleDeleteAccount } from "../controllers/userControllers.js";
+import { initRegistration, verifyPhoneOtp, resendPhoneOtp, cancelRegistration, completeRegistration, logout, signInUsingOtp, SignInVerifyPhoneOtp, signIn, forgotPasswordPhone, forgotPasswordPhoneVerify, forgotPasswordUpdate, handleDeleteAccount } from "../controllers/userControllers.js";
 import userAuth from "../middleware/userAuth.js";
 import forgotPasswordAuth from "../middleware/forgotPasswordAuth.js";
 import registrationAuth from "../middleware/registrationAuth.js";
@@ -12,6 +12,8 @@ router.post("/init-registration", initRegistration);
 router.post("/verify-phone", registrationAuth, verifyPhoneOtp);
 // Resend is scoped to the temporary registration session, not a caller supplied phone alone.
 router.post("/resend-phone-otp", registrationAuth, resendPhoneOtp);
+router.post("/cancel-registration", registrationAuth, cancelRegistration);
+router.post("/complete-registration", registrationAuth, completeRegistration);
 
 // Password sign-in accepts email or phone as `username`.
 router.post("/email/sign-in", signIn);

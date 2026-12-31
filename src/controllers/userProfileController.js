@@ -382,8 +382,13 @@ export const handleUpdatePassword = async (req, res) => {
 
         if (!isValidPass) return sendRes(res, 400, false, "Strong password required");
 
-        const user = await User.findById(id).select("+password");
+        const user = await User.findById(id).select("+password isPhoneVerified profileStage");
         if (!user) return sendRes(res, 404, false, "User not found");
+
+        // The registration cookie may edit profile setup only after phone OTP verification.
+        if (req.user?.purpose === "account_verification" && !user.isPhoneVerified) {
+            return sendRes(res, 403, false, "Verify your phone number before setting a password");
+        }
 
         // Registration sets the first password after phone verification; an
         // existing credential always requires proof of the current password.
