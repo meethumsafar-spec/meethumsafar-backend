@@ -93,6 +93,13 @@ app.use("/api/v1/auth/resend-phone-otp", otpLimiter);
 app.use("/api/v1/auth/phone/sign-in", otpLimiter);
 app.use("/api/v1/auth/forgot-password/phone", otpLimiter);
 app.use("/api/v1/app/guest", guestDiscoveryLimiter);
+// Vercel's visible `/v1` aliases must carry the same ceilings as `/api/v1`.
+app.use("/v1", apiLimiter);
+app.use("/v1/auth/init-registration", otpLimiter);
+app.use("/v1/auth/resend-phone-otp", otpLimiter);
+app.use("/v1/auth/phone/sign-in", otpLimiter);
+app.use("/v1/auth/forgot-password/phone", otpLimiter);
+app.use("/v1/app/guest", guestDiscoveryLimiter);
 
 /*
 |--------------------------------------------------------------------------

@@ -47,8 +47,12 @@ export const handleGetChatThreads = async (req, res) => {
         const profile = await getMyProfile(id);
         if (!profile) return sendRes(res, 404, false, "Profile not found");
 
-        const limit = Math.min(parseInt(req.query.limit, 10) || 10, 50);
-        const { cursor } = req.query;
+        // Mobile sends pagination in the POST body; also accept query params
+        // for older clients that used the same route through URL parameters.
+        const requestParams = req.body && typeof req.body === "object" ? req.body : {};
+        const requestedLimit = req.query.limit ?? requestParams.limit;
+        const limit = Math.min(parseInt(requestedLimit, 10) || 10, 50);
+        const cursor = req.query.cursor ?? requestParams.cursor;
 
         const query = { participants: profile._id };
 
@@ -274,7 +278,16 @@ export const handleEditMessage = async (req, res) => {
         targetMessage.message = message;
         targetMessage.isEdited = true;
         
-        await chat.save();
+        // Former undefined-model save caused every valid edit to return 500.
+        // await chat.save();
+        await targetMessage.save();
+        const editedPreview = targetMessage.type === "text"
+            ? targetMessage.message
+            : `Sent ${targetMessage.type}`;
+        await ChatThread.updateOne(
+            { _id: threadId, lastMessageAt: targetMessage.createdAt },
+            { $set: { lastMessage: editedPreview } },
+        );
 
         await enqueueOutboxEvent("chat.edit", {
             senderProfileId: profile._id,
@@ -333,7 +346,13 @@ export const handleDeleteMessage = async (req, res) => {
         targetMessage.mediaUrl = null;
         // targetMessage.type = "text";
 
-        await chat.save();
+        // Former undefined-model save caused every valid delete to return 500.
+        // await chat.save();
+        await targetMessage.save();
+        await ChatThread.updateOne(
+            { _id: threadId, lastMessageAt: targetMessage.createdAt },
+            { $set: { lastMessage: "This message was deleted" } },
+        );
 
         await enqueueOutboxEvent("chat.edit", {
             senderProfileId: profile._id,
@@ -403,7 +422,8 @@ export const handleGetMessages = async (req, res) => {
         }
         const [descendingMessages, chat] = await Promise.all([
             ChatMessage.find(messageQuery).sort({ createdAt: -1, _id: -1 }).limit(parsedLimit + 1).lean(),
-            Chat.findOne({ threadId }).select("lastMessage lastMessageAt").lean(),
+            // Current writes update ChatThread; the legacy Chat summary may be stale or absent.
+            ChatThread.findById(threadId).select("lastMessage lastMessageAt").lean(),
         ]);
         const hasMore = descendingMessages.length > parsedLimit;
         const pageMessages = hasMore ? descendingMessages.slice(0, parsedLimit) : descendingMessages;
