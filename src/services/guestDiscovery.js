@@ -2,7 +2,9 @@ import { createHash, randomBytes } from "crypto";
 import GuestDiscoverySession from "../models/GuestDiscoverySession.js";
 import env from "../config/env.js";
 
-export const GUEST_PROFILE_LIMIT = 15;
+// Former 15-profile session limit retained for rollback/reference.
+// export const GUEST_PROFILE_LIMIT = 15;
+export const GUEST_PROFILE_LIMIT = 50;
 export const GUEST_SESSION_COOKIE = "guestDiscovery";
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const COOKIE_OPTIONS = {
