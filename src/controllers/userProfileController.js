@@ -76,7 +76,9 @@ export const getProfile = async (req, res) => {
         const updatedProfile = { ...userProfile, images: signImages };
         let newLocation = {};
         if (location.status) newLocation = location.data;
-        const socket_token = generateToken({ id: user._id, role: "user", purpose: "socket", authVersion: user.authVersion || 0 });
+        const socket_token = purpose === "grant_access"
+            ? generateToken({ id: user._id, role: "user", purpose: "socket", authVersion: user.authVersion || 0 })
+            : null;
         const count = await handleGetCount(userProfile?._id);
         const completionPercentage = getProfileCompletion(updatedProfile);
         return sendRes(res, 200, true, "User profile", { user, profile: updatedProfile, location: newLocation, preferences: profilePreferences, count, socket_token, completionPercentage });
@@ -344,8 +346,24 @@ export const handleUpdatePrompts = async (req, res) => {
 
         const longPrompt = cleanedPrompts.some((prompt) => prompt.description.length > 180);
         if (longPrompt) return sendRes(res, 400, false, "Prompt description cannot exceed 180 characters");
-        const user = await User.findById(id).select("-password -otp -refreshToken");
+        const user = await User.findById(id).select("+password isPhoneVerified profileStage authVersion");
         if (!user) return sendRes(res, 404, false, "User not found");
+        if (!user.isPhoneVerified) return sendRes(res, 403, false, "Phone verification required");
+
+        const existingProfile = await UserProfile.findOne({ userId: id }).lean();
+        const hasPassword = Boolean(user.password);
+        const hasBasicDetails = Boolean(existingProfile?.fullName?.trim() && existingProfile?.dob && existingProfile?.gender);
+        const hasPhotos = Array.isArray(existingProfile?.images) && existingProfile.images.length >= 1;
+
+        if (!hasPassword || !hasBasicDetails || !hasPhotos) {
+            return sendRes(
+                res,
+                400,
+                false,
+                "Please complete password, basic details (name, date of birth, gender), and upload at least one photo before finishing onboarding"
+            );
+        }
+
         const userProfile = await UserProfile.findOneAndUpdate(
             { userId: id },
             { $set: { userId: id, prompts: cleanedPrompts, status: "active" } },
@@ -353,9 +371,9 @@ export const handleUpdatePrompts = async (req, res) => {
         );
         if (user.profileStage !== "complete") user.profileStage = "complete";
         await user.save();
-        // The registration token is intentionally limited to onboarding. Once
-        // the profile is complete, issue a normal session for business APIs.
-        if (req.user?.purpose === "account_verification") {
+        // The onboarding token is intentionally limited to onboarding. Once
+        // required onboarding steps are complete, issue a normal session for business APIs.
+        if (req.user?.purpose === "onboarding") {
             setAuthCookie(res, generateToken({ id: user._id.toString(), role: "user", purpose: "grant_access", authVersion: user.authVersion || 0 }));
         }
         return sendRes(res, 200, true, "Prompts updated successfully", userProfile);
@@ -390,7 +408,7 @@ export const handleUpdatePassword = async (req, res) => {
         if (user.password && (!password || !(await validatePassword(password, user.password)))) {
             return sendRes(res, 400, false, "Current password is incorrect");
         }
-        if (!user.password && req.user?.purpose !== "account_verification") {
+        if (!user.password && req.user?.purpose !== "onboarding") {
             return sendRes(res, 400, false, "Current password is not configured");
         }
 

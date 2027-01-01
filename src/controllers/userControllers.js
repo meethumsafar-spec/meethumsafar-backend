@@ -17,6 +17,7 @@ import { isValidEmail, isValidPhoneNumber } from "../validations/phone.js";
 import { hashPassword, isValidPassword, validatePassword } from "../services/password.js";
 import { getIOFromReq } from "../utils/getIoFromReq.js";
 import { enqueueOutboxEvent } from "../services/outbox.js";
+import { triggerOtpOutboxDelivery } from "../workers/outboxWorker.js";
 // Fix B3: track per-user password failures without adding a Redis dependency.
 import { isLocked, recordFailure, reset as resetLoginFailures } from "../services/lockout.js";
 
@@ -69,9 +70,6 @@ export const initRegistration = async (req, res) => {
     // Fix E1: identify existing users before applying lifecycle-specific branches.
     let user = await User.findOne({ phone });
 
-    // Fix E1: record the actual decision inputs without logging the complete phone number.
-    console.log({ phone: maskPhoneForAuthLog(phone), found: !!user, status: user?.status, stage: user?.profileStage, branch: "E1-debug" });
-
     // Fix E1: migrate legacy soft-deleted rows into the phone-retention registry and release the sparse unique phone key.
     if (user?.status === "deleted") {
       const deletedAt = user.deletedAt || user.updatedAt || new Date();
@@ -117,16 +115,17 @@ export const initRegistration = async (req, res) => {
     const registrationFilter = user
       ? { _id: user._id, phone, status: user.status }
       : { phone };
+    const otpSetFields = {
+      otp: { codeHash: hashOtp(code), expiresAt, attempts: 0 },
+    };
+    if (!user) {
+      otpSetFields.isPhoneVerified = false;
+    }
+
     const newUser = await User.findOneAndUpdate(
       registrationFilter,
       {
-        $set: {
-          // [DEPRECATED A1] New registrations no longer persist OTP plaintext in the User document.
-          /* otp: { code, expiresAt, attempts: 0 }, */
-          // Fix A1: persist only the one-way digest while keeping the plaintext in the short-lived outbox task for delivery.
-          otp: { codeHash: hashOtp(code), expiresAt, attempts: 0 },
-          isPhoneVerified: false,
-        },
+        $set: otpSetFields,
       },
       {
         // Mongoose 9: return the upserted/current document without deprecated `new: true`.
@@ -140,7 +139,8 @@ export const initRegistration = async (req, res) => {
     );
     // Fix E1: report a concurrent account-state transition instead of dereferencing a null update result.
     if (!newUser) return sendRes(res, 409, false, "ACCOUNT_STATE_CHANGED", { hint: "retry_registration" });
-    await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    const otpEvent = await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    triggerOtpOutboxDelivery(otpEvent?._id);
 
     /*
     |--------------------------------------------------------------------------
@@ -278,9 +278,9 @@ export const verifyPhoneOtp = async (req, res) => {
     |--------------------------------------------------------------------------
     */
 
-    // Fix A1: explicitly load hidden OTP digest fields for new verification and legacy plaintext fallback.
+    // Select otp.attempts alongside hidden +otp.* fields (selecting parent `otp` causes a Mongoose 9 path collision).
     const user = await User.findById(id).select(
-      "phone otp isPhoneVerified status deletedAt profileStage authVersion +otp.codeHash +otp.code +otp.expiresAt"
+      "phone otp.attempts isPhoneVerified status deletedAt profileStage authVersion +otp.codeHash +otp.code +otp.expiresAt"
     );
 
     if (!user) {
@@ -302,7 +302,7 @@ export const verifyPhoneOtp = async (req, res) => {
       return sendRes(res, 403, false, "User account is not active");
     }
 
-    if (user.isPhoneVerified && user.status !== "deleted") {
+    if (user.isPhoneVerified && user.status !== "deleted" && user.profileStage === "complete") {
       return sendRes(
         res,
         400,
@@ -431,7 +431,7 @@ export const verifyPhoneOtp = async (req, res) => {
       // User document with the same unique phone.
       user.status = "active";
       user.deletedAt = null;
-    } else {
+    } else if (!user.profileStage || user.profileStage === "init") {
       user.profileStage = "password";
     }
     // Fix A1: clear the one-time digest after successful verification.
@@ -442,15 +442,16 @@ export const verifyPhoneOtp = async (req, res) => {
 
     await user.save();
 
-    if (isReactivation && user.profileStage === "complete") {
-      const accessToken = generateToken({
-        id: user._id.toString(),
-        role: "user",
-        purpose: "grant_access",
-        authVersion: user.authVersion || 0,
-      });
-      setAuthCookie(res, accessToken);
-    }
+    const nextPurpose = isReactivation && user.profileStage === "complete"
+      ? "grant_access"
+      : "onboarding";
+    const accessToken = generateToken({
+      id: user._id.toString(),
+      role: "user",
+      purpose: nextPurpose,
+      authVersion: user.authVersion || 0,
+    });
+    setAuthCookie(res, accessToken);
 
     logger.info(
       {
@@ -552,7 +553,8 @@ export const resendPhoneOtp = async (req, res) => {
     user.otp = { codeHash: hashOtp(code), expiresAt, attempts: 0 };
 
     await user.save();
-    await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    const resendOtpEvent = await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    triggerOtpOutboxDelivery(resendOtpEvent?._id);
 
     /*
     |--------------------------------------------------------------------------
@@ -723,7 +725,8 @@ export const signInUsingOtp = async (req, res) => {
     user.otp = { codeHash: hashOtp(code), expiresAt, attempts: 0 };
 
     await user.save();
-    await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    const loginOtpEvent = await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    triggerOtpOutboxDelivery(loginOtpEvent?._id);
 
     // [DEPRECATED C2] Legacy shared phone_verification purpose remains accepted for already-issued sessions.
     /* const token = generateToken({ id: user._id.toString(), role: "user", purpose: "phone_verification", authVersion: user.authVersion || 0 }); */
@@ -768,8 +771,8 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
       return sendRes(res, 401, false, "Invalid verification session");
     }
 
-    // Fix A1: verification needs hidden codeHash and legacy code while retaining status/version checks.
-    const user = await User.findById(id).select("otp status authVersion +otp.codeHash +otp.code +otp.expiresAt");
+    // Select otp.attempts alongside hidden +otp.* fields (selecting parent `otp` causes a Mongoose 9 path collision).
+    const user = await User.findById(id).select("otp.attempts status authVersion +otp.codeHash +otp.code +otp.expiresAt");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
@@ -864,7 +867,8 @@ export const forgotPasswordPhone = async (req, res) => {
     user.otp = { codeHash: hashOtp(code), expiresAt, attempts: 0 };
 
     await user.save();
-    await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    const forgotOtpEvent = await enqueueOutboxEvent("otp.send", { phone, otp: code });
+    triggerOtpOutboxDelivery(forgotOtpEvent?._id);
 
     // [DEPRECATED C2] Existing forgot-password OTP sessions used the shared phone_verification purpose.
     /* const token = generateToken({ id: user._id.toString(), role: "user", purpose: "phone_verification", authVersion: user.authVersion || 0 }); */
@@ -910,8 +914,8 @@ export const forgotPasswordPhoneVerify = async (req, res) => {
       return sendRes(res, 401, false, "Invalid verification session");
     }
 
-    // Fix A1: explicitly load hashed OTP and legacy plaintext fields during the migration window.
-    const user = await User.findById(id).select("otp status authVersion +otp.codeHash +otp.code +otp.expiresAt");
+    // Select otp.attempts alongside hidden +otp.* fields (selecting parent `otp` causes a Mongoose 9 path collision).
+    const user = await User.findById(id).select("otp.attempts status authVersion +otp.codeHash +otp.code +otp.expiresAt");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");

@@ -1,5 +1,7 @@
 // Fix G2: assign a stable process identity to each worker for atomic event claims.
 import { randomUUID } from "crypto";
+import { waitUntil } from "@vercel/functions";
+import mongoose from "mongoose";
 import OutboxEvent from "../models/OutboxEvent.js";
 import Notification from "../models/Notification.js";
 import Profile from "../models/profileSchema.js";
@@ -21,8 +23,7 @@ const deliver = async (event, io) => {
   if (event.type === "otp.send") {
     // Fix A1: fetch hidden hash/plaintext fields and suppress stale or expired events before provider delivery.
     const currentUser = await User.findOne({ phone: payload.phone }).select("+otp.code +otp.codeHash +otp.expiresAt").lean();
-    // Resends rotate the stored OTP; suppress older queued codes that would
-    // otherwise arrive late and confuse/block the current verification attempt.
+    // Resends rotate the stored OTP and expired OTPs fail verifyOtp; never send expired/stale OTPs.
     if (!currentUser || !verifyOtp(currentUser.otp, payload.otp)) return;
     // Fix G2: use the durable outbox id as the provider request idempotency key.
     const result = await handleOtpSend({ ...payload, idempotencyKey: String(event._id) });
@@ -87,18 +88,113 @@ const deliver = async (event, io) => {
   throw new Error(`Unknown outbox event type: ${event.type}`);
 };
 
+const finalizeClaimedEvent = async (event, io) => {
+  try {
+    await deliver(event, io);
+    const completedFields = { status: "done", lockedAt: null, claimedBy: null, lastError: null };
+    if (event.type === "otp.send") {
+      completedFields.payload = null;
+      completedFields.payloadPurgedAt = new Date();
+    }
+    await OutboxEvent.updateOne({ _id: event._id, status: "processing", claimedBy: workerId }, {
+      $set: completedFields,
+    });
+    return { status: "done" };
+  } catch (error) {
+    const delayMs = Math.min(60_000, 1_000 * (2 ** Math.min(event.attempts, 6)));
+    const exhaustedOtpFields = event.type === "otp.send" && event.attempts >= 10
+      ? { payload: null, payloadPurgedAt: new Date() }
+      : {};
+    await OutboxEvent.updateOne({ _id: event._id, status: "processing", claimedBy: workerId }, {
+      $set: {
+        status: event.attempts >= 10 ? "failed" : "pending",
+        lockedAt: null,
+        claimedBy: null,
+        availableAt: new Date(Date.now() + delayMs),
+        lastError: String(error.message).slice(0, 500),
+        ...exhaustedOtpFields,
+      },
+    });
+    if (event.attempts >= 10) {
+      let alertUserId = event.payload?.userId || null;
+      if (!alertUserId && event.type === "otp.send" && event.payload?.phone) {
+        const owner = await User.findOne({ phone: event.payload.phone }).select("_id").lean().catch(() => null);
+        alertUserId = owner?._id ? String(owner._id) : null;
+      }
+      if (!alertUserId && event.payload?.senderProfileId) {
+        const sender = await Profile.findById(event.payload.senderProfileId).select("userId").lean().catch(() => null);
+        alertUserId = sender?.userId ? String(sender.userId) : null;
+      }
+      console.error("[ALERT G3] Outbox retries exhausted", { eventId: String(event._id), userId: alertUserId, attempts: event.attempts });
+    }
+    logger.error({ eventId: String(event._id), type: event.type, error: error.message }, "Outbox delivery failed");
+    return { status: "error" };
+  }
+};
+
+// Vercel waitUntil & retry endpoint must ONLY ever claim pending/stale-processing otp.send events.
+export const processOtpOutboxEventById = async (eventId) => {
+  if (!eventId || !mongoose.Types.ObjectId.isValid(eventId)) return null;
+  const now = new Date();
+  const event = await OutboxEvent.findOneAndUpdate(
+    {
+      _id: new mongoose.Types.ObjectId(eventId),
+      type: "otp.send",
+      availableAt: { $lte: now },
+      $or: [
+        { status: "pending" },
+        { status: "processing", lockedAt: { $lte: new Date(now.getTime() - 60_000) } },
+      ],
+    },
+    { $set: { status: "processing", lockedAt: now, claimedBy: workerId }, $inc: { attempts: 1 } },
+    { returnDocument: "after" },
+  ).lean();
+
+  if (!event) return null;
+  return finalizeClaimedEvent(event, null);
+};
+
+export const processPendingOtpOutboxBatch = async (batchSize = 25) => {
+  let processed = 0;
+  for (let count = 0; count < batchSize; count += 1) {
+    const now = new Date();
+    const event = await OutboxEvent.findOneAndUpdate(
+      {
+        type: "otp.send",
+        availableAt: { $lte: now },
+        $or: [
+          { status: "pending" },
+          { status: "processing", lockedAt: { $lte: new Date(now.getTime() - 60_000) } },
+        ],
+      },
+      { $set: { status: "processing", lockedAt: now, claimedBy: workerId }, $inc: { attempts: 1 } },
+      { returnDocument: "after", sort: { availableAt: 1, createdAt: 1 } },
+    ).lean();
+    if (!event) break;
+    await finalizeClaimedEvent(event, null);
+    processed += 1;
+  }
+  return processed;
+};
+
+export const triggerOtpOutboxDelivery = (eventId) => {
+  if (!eventId) return;
+  const task = processOtpOutboxEventById(eventId).catch((error) => {
+    logger.error({ eventId: String(eventId), error: error.message }, "Immediate OTP outbox delivery failed");
+  });
+  try {
+    waitUntil(task);
+  } catch {
+    void task;
+  }
+};
+
 export const processOutboxBatch = async (io, batchSize = 25) => {
   if (polling) return;
   polling = true;
   try {
     for (let count = 0; count < batchSize; count += 1) {
       const now = new Date();
-      // [DEPRECATED G2] Prior atomic claim omitted an owner id for cross-instance observability.
-      /* const event = await OutboxEvent.findOneAndUpdate(
-        { availableAt: { $lte: now }, $or: [{ status: "pending" }, { status: "processing", lockedAt: { $lte: new Date(now.getTime() - 60_000) } }] },
-        { $set: { status: "processing", lockedAt: now }, $inc: { attempts: 1 } },
-        { returnDocument: "after", sort: { availableAt: 1, createdAt: 1 } },
-      ).lean(); */
       // Fix G2: atomically claim one eligible event and persist the claiming worker identity.
       const event = await OutboxEvent.findOneAndUpdate(
         {
@@ -113,51 +209,7 @@ export const processOutboxBatch = async (io, batchSize = 25) => {
       ).lean();
       if (!event) break;
 
-      try {
-        await deliver(event, io);
-        // [DEPRECATED A2] Old completion retained sensitive OTP payloads indefinitely.
-        /* await OutboxEvent.updateOne({ _id: event._id, status: "processing" }, { $set: { status: "done", lockedAt: null, lastError: null } }); */
-        // Fix A2/G2: atomically complete the event, release its claim, and purge OTP payload after provider success.
-        const completedFields = { status: "done", lockedAt: null, claimedBy: null, lastError: null };
-        if (event.type === "otp.send") {
-          completedFields.payload = null;
-          completedFields.payloadPurgedAt = new Date();
-        }
-        await OutboxEvent.updateOne({ _id: event._id, status: "processing", claimedBy: workerId }, {
-          $set: completedFields,
-        });
-      } catch (error) {
-        const delayMs = Math.min(60_000, 1_000 * (2 ** Math.min(event.attempts, 6)));
-        // Fix A2: erase an OTP payload when retry exhaustion makes further delivery impossible.
-        const exhaustedOtpFields = event.type === "otp.send" && event.attempts >= 10
-          ? { payload: null, payloadPurgedAt: new Date() }
-          : {};
-        await OutboxEvent.updateOne({ _id: event._id, status: "processing", claimedBy: workerId }, {
-          $set: {
-            status: event.attempts >= 10 ? "failed" : "pending",
-            lockedAt: null,
-            claimedBy: null,
-            availableAt: new Date(Date.now() + delayMs),
-            lastError: String(error.message).slice(0, 500),
-            ...exhaustedOtpFields,
-          },
-        });
-        // Fix G3: alert loudly when a durable event exhausts its configured retry budget.
-        if (event.attempts >= 10) {
-          let alertUserId = event.payload?.userId || null;
-          if (!alertUserId && event.type === "otp.send" && event.payload?.phone) {
-            const owner = await User.findOne({ phone: event.payload.phone }).select("_id").lean().catch(() => null);
-            alertUserId = owner?._id ? String(owner._id) : null;
-          }
-          if (!alertUserId && event.payload?.senderProfileId) {
-            const sender = await Profile.findById(event.payload.senderProfileId).select("userId").lean().catch(() => null);
-            alertUserId = sender?.userId ? String(sender.userId) : null;
-          }
-          // [ALERT G3] Retry exhaustion means this task will not be delivered automatically.
-          console.error("[ALERT G3] Outbox retries exhausted", { eventId: String(event._id), userId: alertUserId, attempts: event.attempts });
-        }
-        logger.error({ eventId: String(event._id), type: event.type, error: error.message }, "Outbox delivery failed");
-      }
+      await finalizeClaimedEvent(event, io);
     }
   } finally {
     polling = false;

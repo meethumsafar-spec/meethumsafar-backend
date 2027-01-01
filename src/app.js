@@ -1,4 +1,5 @@
-﻿import express from "express";
+import express from "express";
+import crypto from "crypto";
 import cors from "cors";
 import fs from "fs";
 import path from "path";
@@ -23,6 +24,7 @@ import premiumRoutes from "./routes/premiumRoutes.js";
 import razorpayRoutes from "./routes/razorpayRoutes.js";
 import referralRoutes from "./routes/referralRoutes.js";
 import { handleRzWebhook } from "./controllers/razorpayController.js";
+import { processPendingOtpOutboxBatch } from "./workers/outboxWorker.js";
 import { isReactRoute } from "./utils/reactPublicRoutes.js";
 import { fileURLToPath } from "url";
 
@@ -87,12 +89,12 @@ const guestDiscoveryLimiter = rateLimit({
   message: { success: false, message: "Too many discovery requests. Please retry later." },
 });
 
-app.use("/api", apiLimiter);
-app.use("/api/v1/auth/init-registration", otpLimiter);
-app.use("/api/v1/auth/resend-phone-otp", otpLimiter);
-app.use("/api/v1/auth/phone/sign-in", otpLimiter);
-app.use("/api/v1/auth/forgot-password/phone", otpLimiter);
-app.use("/api/v1/app/guest", guestDiscoveryLimiter);
+app.use(["/api", "/v1"], apiLimiter);
+app.use(["/api/v1/auth/init-registration", "/v1/auth/init-registration"], otpLimiter);
+app.use(["/api/v1/auth/resend-phone-otp", "/v1/auth/resend-phone-otp"], otpLimiter);
+app.use(["/api/v1/auth/phone/sign-in", "/v1/auth/phone/sign-in"], otpLimiter);
+app.use(["/api/v1/auth/forgot-password/phone", "/v1/auth/forgot-password/phone"], otpLimiter);
+app.use(["/api/v1/app/guest", "/v1/app/guest"], guestDiscoveryLimiter);
 
 /*
 |--------------------------------------------------------------------------
@@ -244,6 +246,33 @@ app.use(`${vercelVisibleBasePath}/profile-block`, blockProfileRoutes);
 app.use(`${vercelVisibleBasePath}/premium`, premiumRoutes);
 app.use(`${vercelVisibleBasePath}/rz`, razorpayRoutes);
 app.use(`${vercelVisibleBasePath}/referral`, referralRoutes);
+
+// Protected internal retry endpoint for pending/stuck otp.send outbox events only.
+const handleOtpOutboxRetry = async (req, res) => {
+  const cronSecret = process.env.CRON_SECRET;
+  if (!cronSecret) {
+    return sendRes(res, 503, false, "CRON_SECRET is not configured");
+  }
+
+  const authHeader = req.headers.authorization || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
+  const expected = Buffer.from(cronSecret, "utf8");
+  const received = Buffer.from(token, "utf8");
+
+  if (!token || received.length !== expected.length || !crypto.timingSafeEqual(received, expected)) {
+    return sendRes(res, 401, false, "Unauthorized");
+  }
+
+  try {
+    const processed = await processPendingOtpOutboxBatch(25);
+    return sendRes(res, 200, true, "OTP outbox retry completed", { processed });
+  } catch (error) {
+    return sendRes(res, 500, false, "Failed to process OTP outbox");
+  }
+};
+
+app.get(["/api/v1/internal/outbox/retry", "/v1/internal/outbox/retry"], handleOtpOutboxRetry);
+app.post(["/api/v1/internal/outbox/retry", "/v1/internal/outbox/retry"], handleOtpOutboxRetry);
 
 // React build folder
 const reactBuildPath = path.join(__dirname, "react-app");

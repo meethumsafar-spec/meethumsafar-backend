@@ -3,7 +3,7 @@ import Profile from "../models/profileSchema.js";
 import User from "../models/User.js";
 import sendRes from "../utils/sendRes.js";
 import { calculateAge, formatDistance } from "../utils/helper.js";
-import { getPresignedUrls, getProfileImageUrls } from "../services/s3_Service.js";
+import { getGuestProfileImageUrls } from "../services/s3_Service.js";
 import {
   getGuestRemaining,
   getOrCreateGuestSession,
@@ -36,7 +36,10 @@ export const getGuestDiscoverySession = async (req, res) => {
       guestLimitReached: getGuestRemaining(session) === 0,
       gateOnNextProfile: getGuestRemaining(session) === 0,
     });
-  } catch {
+  } catch (error) {
+    if (error?.statusCode === 429) {
+      return sendRes(res, 429, false, error.message);
+    }
     return sendRes(res, 500, false, "Unable to start guest discovery");
   }
 };
@@ -111,36 +114,69 @@ export const discoverGuestProfiles = async (req, res) => {
       profession: profile.profession || null,
       interests: profile.interests || [],
       images: profile.images?.length
-        ? await getProfileImageUrls({ keys: profile.images, imageVariants: profile.imageVariants || [] })
+        ? await getGuestProfileImageUrls({ keys: profile.images, imageVariants: profile.imageVariants || [] })
         : [],
-      // Legacy original-only URL path retained for rollback/reference.
-      // images: profile.images?.length ? await getPresignedUrls({ keys: profile.images }) : [],
       distance: Number((Number(profile.distanceMeters || 0) / 1000).toFixed(1)),
       display_distance: formatDistance(Number(profile.distanceMeters || 0) / 1000),
     })));
 
-    const servedIds = formattedProfiles.map((profile) => String(profile.id));
-    if (servedIds.length) {
-      await session.updateOne({
-        // Keep a bounded proof set for the visible-card endpoint. Only seen IDs
-        // are excluded from future discovery; prefetched cards stay eligible.
-        $push: { presentedProfileIds: { $each: servedIds.map((id) => new mongoose.Types.ObjectId(id)), $slice: -30 } },
-        $set: { expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000) },
-      });
+    const servedObjectIds = formattedProfiles.map((profile) => new mongoose.Types.ObjectId(profile.id));
+    let allowedProfiles = formattedProfiles;
+    let seenCountNow = session.seenProfileIds?.length || 0;
+    let remainingNow = getGuestRemaining(session);
+
+    if (servedObjectIds.length) {
+      // Atomically read the pre-update seenProfileIds so parallel requests cannot
+      // collectively exceed GUEST_PROFILE_LIMIT.
+      const beforeSession = await session.constructor.findOneAndUpdate(
+        { _id: session._id },
+        [
+          {
+            $set: {
+              seenProfileIds: {
+                $slice: [
+                  { $setUnion: [{ $ifNull: ["$seenProfileIds", []] }, servedObjectIds] },
+                  GUEST_PROFILE_LIMIT,
+                ],
+              },
+              presentedProfileIds: {
+                $slice: [
+                  { $concatArrays: [{ $ifNull: ["$presentedProfileIds", []] }, servedObjectIds] },
+                  -30,
+                ],
+              },
+              expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+            },
+          },
+        ],
+        { returnDocument: "before", updatePipeline: true },
+      );
+
+      const priorSeenSet = new Set((beforeSession?.seenProfileIds || []).map(String));
+      const availableSlots = Math.max(0, GUEST_PROFILE_LIMIT - priorSeenSet.size);
+      allowedProfiles = formattedProfiles
+        .filter((profile) => !priorSeenSet.has(String(profile.id)))
+        .slice(0, availableSlots);
+
+      seenCountNow = Math.min(GUEST_PROFILE_LIMIT, priorSeenSet.size + allowedProfiles.length);
+      remainingNow = Math.max(0, GUEST_PROFILE_LIMIT - seenCountNow);
     }
 
     return sendRes(res, 200, true, "Guest profiles fetched successfully", {
-      profiles: formattedProfiles,
-      count: formattedProfiles.length,
+      profiles: allowedProfiles,
+      count: allowedProfiles.length,
       limit: GUEST_PROFILE_LIMIT,
-      seenCount: session.seenProfileIds.length,
-      remaining,
-      guestLimitReached: remaining === 0,
-      gateOnNextProfile: remaining === 0,
+      seenCount: seenCountNow,
+      remaining: remainingNow,
+      guestLimitReached: remainingNow === 0,
+      gateOnNextProfile: remainingNow === 0,
       distance: distanceKm,
-      hasMore: formattedProfiles.length === pageLimit && remaining > formattedProfiles.length,
+      hasMore: allowedProfiles.length === pageLimit && remainingNow > 0,
     });
-  } catch {
+  } catch (error) {
+    if (error?.statusCode === 429) {
+      return sendRes(res, 429, false, error.message);
+    }
     return sendRes(res, 500, false, "Unable to fetch guest profiles");
   }
 };
@@ -174,7 +210,10 @@ export const markGuestProfileSeen = async (req, res) => {
       seenCount: current.seenProfileIds.length, remaining: remainingNow,
       guestLimitReached: remainingNow === 0, gateOnNextProfile: remainingNow === 0,
     });
-  } catch {
+  } catch (error) {
+    if (error?.statusCode === 429) {
+      return sendRes(res, 429, false, error.message);
+    }
     return sendRes(res, 500, false, "Unable to record guest profile view");
   }
 };

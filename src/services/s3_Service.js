@@ -181,6 +181,26 @@ export const getProfileImageUrls = async ({ keys = [], imageVariants = [], expir
     }));
 };
 
+// Guest discovery must never expose raw S3 keys or original full-res URLs.
+export const getGuestProfileImageUrls = async ({ keys = [], imageVariants = [], expiresIn = 3600 }) => {
+    if (!keys.length) return [];
+    const variantsByOriginal = new Map(imageVariants.map((item) => [item.originalKey, item]));
+
+    const resolved = await Promise.all(keys.map(async (key) => {
+        const variants = variantsByOriginal.get(key);
+        if (!variants?.cardKey || !variants?.thumbKey) {
+            return null;
+        }
+        const [cardUrl, thumbnailUrl] = await Promise.all([
+            getPresignedUrl({ key: variants.cardKey, expiresIn }),
+            getPresignedUrl({ key: variants.thumbKey, expiresIn }),
+        ]);
+        return { url: cardUrl, cardUrl, thumbnailUrl };
+    }));
+
+    return resolved.filter(Boolean);
+};
+
 export const deleteFile = async ({key}) => {
     if (!key) return false;
 

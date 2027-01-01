@@ -4,14 +4,14 @@ import User from "../models/User.js";
 import { removeAuthCookie } from "../utils/cookie.js";
 import BlockedToken from "../models/BlockedToken.js";
 
-// Profile onboarding is the only surface that accepts a registration token;
-// all other purposes must be a completed sign-in session.
+// Profile onboarding accepts only a verified onboarding token or a completed
+// sign-in session; unverified account_verification tokens are rejected.
 export default async function profileAuth(req, res, next) {
   const token = req.cookies?.accessToken;
   if (!token) return sendRes(res, 401, false, "Unauthorized");
 
   const payload = verifyToken(token);
-  if (!payload || !["grant_access", "account_verification"].includes(payload.purpose)) {
+  if (!payload || !["grant_access", "onboarding"].includes(payload.purpose)) {
     removeAuthCookie(res);
     return sendRes(res, 401, false, "Invalid token");
   }
@@ -20,10 +20,14 @@ export default async function profileAuth(req, res, next) {
     return sendRes(res, 401, false, "Session has been revoked");
   }
 
-  const user = await User.findById(payload.id).select("status authVersion").lean();
+  const user = await User.findById(payload.id).select("status authVersion isPhoneVerified").lean();
   if (!user || user.status !== "active") {
     removeAuthCookie(res);
     return sendRes(res, 403, false, "User account is not active");
+  }
+  if (!user.isPhoneVerified) {
+    removeAuthCookie(res);
+    return sendRes(res, 401, false, "Phone verification required");
   }
   if ((payload.authVersion || 0) !== (user.authVersion || 0)) {
     removeAuthCookie(res);
