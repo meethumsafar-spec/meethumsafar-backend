@@ -15,6 +15,24 @@ import { getProfileCompletion } from "../utils/profileCompletion.js";
 import { enqueueOutboxEvent } from "../services/outbox.js";
 import { setAuthCookie } from "../utils/cookie.js";
 
+const PROFILE_STAGE_ORDER = [
+    "init",
+    "password",
+    "gallery",
+    "personal-info",
+    "prompts",
+    "complete",
+];
+
+const advanceProfileStage = (user, targetStage) => {
+    if (!user) return;
+    const currentIndex = PROFILE_STAGE_ORDER.indexOf(user.profileStage || "init");
+    const targetIndex = PROFILE_STAGE_ORDER.indexOf(targetStage);
+    if (targetIndex > currentIndex) {
+        user.profileStage = targetStage;
+    }
+};
+
 const handleGetCount = async (profileId = null) => {
     const empty = { matchCount: 0, superLikeCount: 0, likeCount: 0, notificationCount: 0 };
     if (!profileId) return empty;
@@ -269,7 +287,7 @@ export const handleLifeStyle = async (req, res) => {
             { $set: { userId: id, ...updateData } },
             { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
-        if (user?.profileStage !== "complete") user.profileStage = "prompts";
+        advanceProfileStage(user, "prompts");
         await user.save();
         return sendRes(res, 200, true, "Lifestyle updated successfully", userProfile);
     } catch (error) {
@@ -369,7 +387,7 @@ export const handleUpdatePrompts = async (req, res) => {
             { $set: { userId: id, prompts: cleanedPrompts, status: "active" } },
             { returnDocument: "after", upsert: true, runValidators: true, setDefaultsOnInsert: true }
         );
-        if (user.profileStage !== "complete") user.profileStage = "complete";
+        advanceProfileStage(user, "complete");
         await user.save();
         // The onboarding token is intentionally limited to onboarding. Once
         // required onboarding steps are complete, issue a normal session for business APIs.
@@ -415,7 +433,7 @@ export const handleUpdatePassword = async (req, res) => {
         const hashPass = await hashPassword(newPassword);
 
         user.password = hashPass;
-        if (user.profileStage !== "complete") user.profileStage = "gallery";
+        advanceProfileStage(user, "gallery");
         await user.save();
 
         // Never return the credential document after changing its password.
@@ -639,10 +657,8 @@ export const handleUploadProfileImages = async (req, res) => {
             await enqueueOutboxEvent("s3.delete", { keys: validRemoveKeys });
         }
 
-        if (user.profileStage !== "complete") {
-            user.profileStage = "personal-info";
-            await user.save();
-        }
+        advanceProfileStage(user, "personal-info");
+        await user.save();
 
         const signImages = await getProfileImageUrls({ keys: images, imageVariants });
         // Legacy original-only URL generation retained for rollback/reference.

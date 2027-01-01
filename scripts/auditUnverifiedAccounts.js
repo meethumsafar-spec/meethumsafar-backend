@@ -13,7 +13,10 @@ const maskPhone = (phone) => {
 };
 
 const run = async () => {
-  await mongoose.connect(env.MONGODB_URI);
+  await mongoose.connect(env.MONGODB_URI, {
+    autoIndex: false,
+    autoCreate: false,
+  });
 
   try {
     const unverifiedUsers = await User.find({ isPhoneVerified: false })

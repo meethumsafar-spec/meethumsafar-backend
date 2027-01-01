@@ -455,6 +455,47 @@ test("4 & 6. Guest limit enforced in /discover without /seen, daily IP cookie-re
   ]);
   const totalReturned = parallelResults.reduce((sum, r) => sum + (r.json?.data?.profiles?.length || 0), 0);
   assert.ok(totalReturned <= 15, `Expected <= 15 profiles across parallel requests, got ${totalReturned}`);
+
+  // Parallel guest discovery requests targeting DIFFERENT profiles (> 15 available)
+  // must still return at most 15 unique profiles in total.
+  for (let i = 0; i < 20; i += 1) {
+    const u = await User.create({ phone: `98765100${String(i).padStart(2, "0")}`, status: "active" });
+    await Profile.create({
+      userId: u._id,
+      fullName: `MaleCandidate ${i}`,
+      dob: new Date("1996-01-01"),
+      gender: "male",
+      status: "active",
+      location: { type: "Point", coordinates: coords },
+      images: [`dating/profiles/${u._id}/img.jpg`],
+      imageVariants: [{
+        originalKey: `dating/profiles/${u._id}/img.jpg`,
+        thumbKey: `variants/dating/profiles/${u._id}/img.jpg/thumb.webp`,
+        cardKey: `variants/dating/profiles/${u._id}/img.jpg/card.webp`,
+      }],
+    });
+  }
+
+  const diffInit = await request("GET", "/api/v1/app/guest/session", {
+    headers: { "x-forwarded-for": "10.0.0.56" },
+  });
+  assert.equal(diffInit.status, 200);
+  const diffParallel = await Promise.all([
+    request("POST", "/api/v1/app/guest/profile/discover", {
+      cookie: diffInit.cookieHeader,
+      headers: { "x-forwarded-for": "10.0.0.56" },
+      body: { location: { coordinates: coords }, distance: 10, limit: 10, gender: "female" },
+    }),
+    request("POST", "/api/v1/app/guest/profile/discover", {
+      cookie: diffInit.cookieHeader,
+      headers: { "x-forwarded-for": "10.0.0.56" },
+      body: { location: { coordinates: coords }, distance: 10, limit: 10, gender: "male" },
+    }),
+  ]);
+  const diffReturnedIds = diffParallel.flatMap((r) => (r.json?.data?.profiles || []).map((p) => String(p.id)));
+  const diffUniqueIds = new Set(diffReturnedIds);
+  assert.ok(diffUniqueIds.size <= 15, `Expected <= 15 unique profiles across parallel different-filter requests, got ${diffUniqueIds.size}`);
+  assert.equal(diffReturnedIds.length, diffUniqueIds.size);
 });
 
 test("5. Rate limiters apply to /v1/* aliases too", async () => {
@@ -625,4 +666,34 @@ test("0b. Regression: verify-phone rejects wrong and expired OTPs even when isPh
   });
   assert.equal(expiredRes.status, 400);
   assert.equal(extractCookieValue(expiredRes.cookieHeader, "accessToken"), null);
+});
+
+test("0c. Regression: verify-phone increments wrong OTP attempts and blocks/blacklists on 3rd failure", async () => {
+  const initRes = await request("POST", "/api/v1/auth/init-registration", {
+    body: { phone: "9876543244" },
+    headers: { "x-forwarded-for": "10.0.0.98" },
+  });
+  assert.equal(initRes.status, 201);
+  const regCookie = initRes.cookieHeader;
+  const realOtp = await getLatestOtpCode();
+  const wrongOtp = realOtp === "000000" ? "111111" : "000000";
+
+  // Attempt 1
+  const a1 = await request("POST", "/api/v1/auth/verify-phone", { cookie: regCookie, body: { code: wrongOtp } });
+  assert.equal(a1.status, 400);
+  assert.match(a1.json?.message || "", /2 attempts remaining/i);
+
+  // Attempt 2
+  const a2 = await request("POST", "/api/v1/auth/verify-phone", { cookie: regCookie, body: { code: wrongOtp } });
+  assert.equal(a2.status, 400);
+  assert.match(a2.json?.message || "", /1 attempt remaining/i);
+
+  // Attempt 3 -> invalidates OTP and blacklists JWT
+  const a3 = await request("POST", "/api/v1/auth/verify-phone", { cookie: regCookie, body: { code: wrongOtp } });
+  assert.equal(a3.status, 400);
+  assert.match(a3.json?.message || "", /Maximum OTP attempts exceeded/i);
+
+  // Replaying the blacklisted token even with the real OTP must now fail with 401
+  const replay = await request("POST", "/api/v1/auth/verify-phone", { cookie: regCookie, body: { code: realOtp } });
+  assert.equal(replay.status, 401);
 });

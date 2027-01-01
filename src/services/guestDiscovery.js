@@ -26,13 +26,7 @@ const GuestIpQuota = mongoose.models.GuestIpQuota
 
 const hashToken = (token) => createHash("sha256").update(token).digest("hex");
 
-const getClientIp = (req) => {
-  const forwarded = req.headers?.["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.trim()) {
-    return forwarded.split(",")[0].trim();
-  }
-  return req.ip || req.socket?.remoteAddress || "unknown";
-};
+const getClientIp = (req) => req.ip || req.socket?.remoteAddress || "unknown";
 
 const enforceDailyCookieResetCap = async (req) => {
   const ip = getClientIp(req);
