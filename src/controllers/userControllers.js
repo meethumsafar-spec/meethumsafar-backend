@@ -30,6 +30,18 @@ const getDeletedAccountRetentionDays = () => {
 // Fix E1/C1: avoid placing a full phone number in debug logs.
 const maskPhoneForAuthLog = (phone) => `${phone.slice(0, 2)}******${phone.slice(-2)}`;
 
+// Every path that transitions isPhoneVerified from false -> true must use this
+// helper so pre-verification passwords, refresh tokens, and sessions are invalidated.
+const promotePhoneVerified = (user) => {
+  if (!user || user.isPhoneVerified) return false;
+  user.isPhoneVerified = true;
+  user.authVersion = (user.authVersion || 0) + 1;
+  user.password = undefined;
+  user.refreshToken = undefined;
+  user.refreshTokenHash = undefined;
+  return true;
+};
+
 /*
 |--------------------------------------------------------------------------
 | INIT REGISTRATION
@@ -418,16 +430,8 @@ export const verifyPhoneOtp = async (req, res) => {
     |--------------------------------------------------------------------------
     */
 
-    const hadUnverifiedPassword = !user.isPhoneVerified && Boolean(user.password);
-    user.isPhoneVerified = true;
-
-    if (hadUnverifiedPassword) {
-      // Invalidate any password and sessions created while the phone was unverified.
-      user.password = undefined;
-      user.authVersion = (user.authVersion || 0) + 1;
-      user.refreshToken = undefined;
-      user.refreshTokenHash = undefined;
-    }
+    const transitionedToVerified = promotePhoneVerified(user);
+    const requiresNewPassword = transitionedToVerified || !user.password;
 
     /*
     | Clear OTP after successful verification
@@ -451,7 +455,7 @@ export const verifyPhoneOtp = async (req, res) => {
 
     await user.save();
 
-    const nextPurpose = !hadUnverifiedPassword && user.profileStage === "complete"
+    const nextPurpose = !requiresNewPassword && user.profileStage === "complete"
       ? "grant_access"
       : "onboarding";
     const accessToken = generateToken({
@@ -781,7 +785,7 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
     }
 
     // Select otp.attempts alongside hidden +otp.* fields (selecting parent `otp` causes a Mongoose 9 path collision).
-    const user = await User.findById(id).select("otp.attempts status authVersion profileStage +otp.codeHash +otp.code +otp.expiresAt");
+    const user = await User.findById(id).select("otp.attempts status authVersion isPhoneVerified profileStage +otp.codeHash +otp.code +otp.expiresAt");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
@@ -813,7 +817,9 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
       return sendRes(res, 400, false, "Invalid or expired OTP");
     }
 
-    user.isPhoneVerified = true;
+    if (!user.isPhoneVerified) {
+      return sendRes(res, 403, false, "Phone number is not verified");
+    }
     user.otp = undefined;
     await user.save();
 
@@ -924,7 +930,7 @@ export const forgotPasswordPhoneVerify = async (req, res) => {
     }
 
     // Select otp.attempts alongside hidden +otp.* fields (selecting parent `otp` causes a Mongoose 9 path collision).
-    const user = await User.findById(id).select("otp.attempts status authVersion profileStage +otp.codeHash +otp.code +otp.expiresAt");
+    const user = await User.findById(id).select("otp.attempts status authVersion isPhoneVerified profileStage +otp.codeHash +otp.code +otp.expiresAt");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");

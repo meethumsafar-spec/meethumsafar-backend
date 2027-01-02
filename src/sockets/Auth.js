@@ -24,12 +24,13 @@ const SocketAuth = async (socket, next) => {
         }
 
         const [user, revoked] = await Promise.all([
-            User.findById(decoded.id).select("status authVersion").lean(),
+            User.findById(decoded.id).select("status authVersion isPhoneVerified").lean(),
             decoded.tokenId ? BlockedToken.exists({ jti: decoded.tokenId }) : null,
         ]);
         if (
             !user ||
             user.status !== "active" ||
+            !user.isPhoneVerified ||
             (decoded.authVersion || 0) !== (user.authVersion || 0) ||
             revoked
         ) {

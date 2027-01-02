@@ -917,3 +917,176 @@ test("8. Profile image upload strips EXIF/GPS metadata from original and rejects
   assert.equal(badRes.status, 400);
   assert.equal(s3Calls.length, 0);
 });
+
+test("9. Pre-verification grant_access & socket tokens (no password) are rejected before and after OTP verification; verified session works", async () => {
+  const { generateToken } = await import("../src/utils/jwt.js");
+  const { default: SocketAuth } = await import("../src/sockets/Auth.js");
+
+  const runSocketAuth = (token) => new Promise((resolve) => {
+    const fakeSocket = { handshake: { auth: { token } } };
+    SocketAuth(fakeSocket, (err) => resolve({ err: err || null, user: fakeSocket.user || null }));
+  });
+
+  // Unverified complete user WITHOUT a password
+  const user = await User.create({
+    phone: "9876543219",
+    isPhoneVerified: false,
+    profileStage: "complete",
+    status: "active",
+    authVersion: 0,
+  });
+  await Profile.create({
+    userId: user._id,
+    fullName: "NoPass User",
+    dob: new Date("1997-04-04"),
+    gender: "male",
+    status: "active",
+    images: ["dating/profiles/nopass/p1.jpg"],
+  });
+
+  const preVerifyGrantToken = generateToken({
+    id: user._id.toString(),
+    role: "user",
+    purpose: "grant_access",
+    authVersion: 0,
+  });
+  const preVerifySocketToken = generateToken({
+    id: user._id.toString(),
+    role: "user",
+    purpose: "socket",
+    authVersion: 0,
+  });
+
+  // Before verification: both HTTP userAuth and SocketAuth must reject
+  const httpBefore = await request("GET", "/api/v1/matches/", {
+    cookie: `accessToken=${preVerifyGrantToken}`,
+  });
+  assert.equal(httpBefore.status, 403);
+
+  const socketBefore = await runSocketAuth(preVerifySocketToken);
+  assert.ok(socketBefore.err instanceof Error);
+
+  // Real owner verifies via OTP (transitions isPhoneVerified: false -> true, bumps authVersion)
+  const initRes = await request("POST", "/api/v1/auth/init-registration", {
+    body: { phone: "9876543219" },
+    headers: { "x-forwarded-for": "10.0.0.88" },
+  });
+  assert.equal(initRes.status, 201);
+  const otpCode = await getLatestOtpCode();
+
+  const verifyRes = await request("POST", "/api/v1/auth/verify-phone", {
+    cookie: initRes.cookieHeader,
+    body: { code: otpCode },
+  });
+  assert.equal(verifyRes.status, 200);
+
+  // After verification: pre-verification tokens must STILL be rejected (authVersion incremented)
+  const httpAfter = await request("GET", "/api/v1/matches/", {
+    cookie: `accessToken=${preVerifyGrantToken}`,
+  });
+  assert.equal(httpAfter.status, 401);
+
+  const socketAfter = await runSocketAuth(preVerifySocketToken);
+  assert.ok(socketAfter.err instanceof Error);
+
+  // Transitioning isPhoneVerified false -> true issues "onboarding" and requires a new password before "grant_access"
+  const onboardingToken = extractCookieValue(verifyRes.cookieHeader, "accessToken");
+  assert.equal(verifyToken(onboardingToken).purpose, "onboarding");
+
+  const passRes = await request("PATCH", "/api/v1/user/profile/password", {
+    cookie: verifyRes.cookieHeader,
+    body: { newPassword: "VerifiedUser@123" },
+  });
+  assert.equal(passRes.status, 200);
+  const newGrantToken = extractCookieValue(passRes.cookieHeader, "accessToken");
+  assert.equal(verifyToken(newGrantToken).purpose, "grant_access");
+
+  const verifiedHttp = await request("GET", "/api/v1/matches/", {
+    cookie: passRes.cookieHeader,
+  });
+  assert.equal(verifiedHttp.status, 200);
+
+  const profileRes = await request("GET", "/api/v1/user/profile", {
+    cookie: passRes.cookieHeader,
+  });
+  assert.equal(profileRes.status, 200);
+  const freshSocketToken = profileRes.json?.data?.socket_token;
+  assert.ok(freshSocketToken);
+
+  const verifiedSocket = await runSocketAuth(freshSocketToken);
+  assert.equal(verifiedSocket.err, null);
+  assert.equal(verifiedSocket.user?.id, user._id.toString());
+});
+
+test("10. Incomplete unverified account with attacker password: OTP verify invalidates password & tokens; SignInVerifyPhoneOtp rejects unverified", async () => {
+  const { hashPassword } = await import("../src/services/password.js");
+  const { generateToken } = await import("../src/utils/jwt.js");
+  const { hashOtp } = await import("../src/utils/otp.js");
+
+  const attackerPass = "AttackerInc@123";
+  const incompleteVictim = await User.create({
+    phone: "9876543218",
+    password: await hashPassword(attackerPass),
+    isPhoneVerified: false,
+    profileStage: "personal-info",
+    status: "active",
+    authVersion: 0,
+    otp: { codeHash: hashOtp("333444"), expiresAt: new Date(Date.now() + 5 * 60 * 1000), attempts: 0 },
+  });
+
+  // SignInVerifyPhoneOtp must reject unverified accounts (403) and keep isPhoneVerified=false
+  const loginOtpToken = generateToken({
+    id: incompleteVictim._id.toString(),
+    role: "user",
+    purpose: "login_phone_verification",
+    authVersion: 0,
+  });
+  const signInOtpRes = await request("POST", "/api/v1/auth/phone/otp", {
+    cookie: `accessToken=${loginOtpToken}`,
+    body: { code: "333444" },
+  });
+  assert.equal(signInOtpRes.status, 403);
+  const stillUnverified = await User.findById(incompleteVictim._id).lean();
+  assert.equal(stillUnverified.isPhoneVerified, false);
+
+  const attackerOnboardingToken = generateToken({
+    id: incompleteVictim._id.toString(),
+    role: "user",
+    purpose: "onboarding",
+    authVersion: 0,
+  });
+
+  // Real owner verifies via init-registration -> verify-phone
+  const initRes = await request("POST", "/api/v1/auth/init-registration", {
+    body: { phone: "9876543218" },
+    headers: { "x-forwarded-for": "10.0.0.89" },
+  });
+  assert.equal(initRes.status, 201);
+  const otpCode = await getLatestOtpCode();
+
+  const verifyRes = await request("POST", "/api/v1/auth/verify-phone", {
+    cookie: initRes.cookieHeader,
+    body: { code: otpCode },
+  });
+  assert.equal(verifyRes.status, 200);
+
+  // Attacker's old token and old password are both rejected
+  const attackerTokenRes = await request("GET", "/api/v1/user/profile", {
+    cookie: `accessToken=${attackerOnboardingToken}`,
+  });
+  assert.equal(attackerTokenRes.status, 401);
+
+  const attackerPassRes = await request("POST", "/api/v1/auth/password/sign-in", {
+    body: { username: "9876543218", password: attackerPass },
+  });
+  assert.equal(attackerPassRes.status, 400);
+
+  // Owner received onboarding token and can set a new password
+  const ownerOnboarding = extractCookieValue(verifyRes.cookieHeader, "accessToken");
+  assert.equal(verifyToken(ownerOnboarding).purpose, "onboarding");
+  const setNewPass = await request("PATCH", "/api/v1/user/profile/password", {
+    cookie: verifyRes.cookieHeader,
+    body: { newPassword: "OwnerIncNew@123" },
+  });
+  assert.equal(setNewPass.status, 200);
+});

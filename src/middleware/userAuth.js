@@ -28,7 +28,7 @@ export const authenticate = async (req, res, next) => {
     return sendRes(res, 401, false, "Invalid token");
   }
   
-  const user = await User.findById(payload.id).select("status authVersion").lean();
+  const user = await User.findById(payload.id).select("status authVersion isPhoneVerified").lean();
 
   if (!user) {
     return sendRes(res, 401, false, "User not found");
@@ -39,6 +39,11 @@ export const authenticate = async (req, res, next) => {
   if (user.status !== "active") {
     removeAuthCookie(res);
     return sendRes(res, 403, false, "User account is not active");
+  }
+
+  if (!user.isPhoneVerified) {
+    removeAuthCookie(res);
+    return sendRes(res, 403, false, "Phone verification required");
   }
 
   // Older JWTs omit authVersion and are treated as version 0 for compatibility.
