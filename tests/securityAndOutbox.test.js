@@ -389,11 +389,13 @@ test("4 & 6. Guest limit enforced in /discover without /seen, daily IP cookie-re
   assert.equal(d1.json.data.seenCount, 10);
   assert.equal(d1.json.data.remaining, 5);
 
-  // Check image fields: no originalUrl and no key
+  // Check image fields when variants exist: card/thumb only, never original, no originalUrl and no key
   const firstImg = d1.json.data.profiles[0].images[0];
   assert.ok(firstImg.cardUrl);
   assert.ok(firstImg.thumbnailUrl);
   assert.ok(firstImg.url);
+  assert.match(firstImg.cardUrl, /card\.webp/);
+  assert.match(firstImg.thumbnailUrl, /thumb\.webp/);
   assert.equal(firstImg.originalUrl, undefined);
   assert.equal(firstImg.key, undefined);
 
@@ -496,6 +498,33 @@ test("4 & 6. Guest limit enforced in /discover without /seen, daily IP cookie-re
   const diffUniqueIds = new Set(diffReturnedIds);
   assert.ok(diffUniqueIds.size <= 15, `Expected <= 15 unique profiles across parallel different-filter requests, got ${diffUniqueIds.size}`);
   assert.equal(diffReturnedIds.length, diffUniqueIds.size);
+
+  // Guest fallback: profile WITHOUT imageVariants gets signed original URL for url/cardUrl/thumbnailUrl, still without key or originalUrl
+  const noVariantUser = await User.create({ phone: "9876520001", status: "active" });
+  const noVariantCoords = [72.8777, 19.076];
+  await Profile.create({
+    userId: noVariantUser._id,
+    fullName: "LegacyNoVariants",
+    dob: new Date("1997-01-01"),
+    gender: "female",
+    status: "active",
+    location: { type: "Point", coordinates: noVariantCoords },
+    images: ["dating/profiles/legacy/original-only.jpg"],
+    imageVariants: [],
+  });
+
+  const legacyDiscover = await request("POST", "/api/v1/app/guest/profile/discover", {
+    headers: { "x-forwarded-for": "10.0.0.57" },
+    body: { location: { coordinates: noVariantCoords }, distance: 5, limit: 5 },
+  });
+  assert.equal(legacyDiscover.status, 200);
+  assert.equal(legacyDiscover.json.data.profiles.length, 1);
+  const legacyImg = legacyDiscover.json.data.profiles[0].images[0];
+  assert.match(legacyImg.url, /original-only\.jpg/);
+  assert.equal(legacyImg.cardUrl, legacyImg.url);
+  assert.equal(legacyImg.thumbnailUrl, legacyImg.url);
+  assert.equal(legacyImg.originalUrl, undefined);
+  assert.equal(legacyImg.key, undefined);
 });
 
 test("5. Rate limiters apply to /v1/* aliases too", async () => {
@@ -696,4 +725,195 @@ test("0c. Regression: verify-phone increments wrong OTP attempts and blocks/blac
   // Replaying the blacklisted token even with the real OTP must now fail with 401
   const replay = await request("POST", "/api/v1/auth/verify-phone", { cookie: regCookie, body: { code: realOtp } });
   assert.equal(replay.status, 401);
+});
+
+test("7. signIn & SignInVerifyPhoneOtp: reject unverified accounts, issue onboarding for incomplete profiles, and invalidate pre-verification password/tokens", async () => {
+  const { hashPassword } = await import("../src/services/password.js");
+  const { generateToken } = await import("../src/utils/jwt.js");
+
+  // Case A: Attacker set a password and minted a token while isPhoneVerified=false (complete profile)
+  const attackerPass = "Attacker@123";
+  const attackerHashed = await hashPassword(attackerPass);
+  const victimUser = await User.create({
+    phone: "9876543233",
+    email: "victim@example.com",
+    password: attackerHashed,
+    isPhoneVerified: false,
+    profileStage: "complete",
+    status: "active",
+    authVersion: 0,
+  });
+  await Profile.create({
+    userId: victimUser._id,
+    fullName: "Victim User",
+    dob: new Date("1997-03-15"),
+    gender: "female",
+    status: "active",
+    images: ["dating/profiles/victim/p1.jpg"],
+  });
+  const attackerToken = generateToken({
+    id: victimUser._id.toString(),
+    role: "user",
+    purpose: "grant_access",
+    authVersion: 0,
+  });
+  const attackerCookie = `accessToken=${attackerToken}`;
+
+  // Unverified email/phone signIn must be rejected (403)
+  const emailLoginBefore = await request("POST", "/api/v1/auth/password/sign-in", {
+    body: { username: "victim@example.com", password: attackerPass },
+  });
+  assert.equal(emailLoginBefore.status, 403);
+
+  const phoneLoginBefore = await request("POST", "/api/v1/auth/password/sign-in", {
+    body: { username: "9876543233", password: attackerPass },
+  });
+  assert.equal(phoneLoginBefore.status, 403);
+
+  // Real owner initializes registration & verifies OTP -> preserves profile, clears attacker password, bumps authVersion, issues onboarding (NOT grant_access)
+  const initRes = await request("POST", "/api/v1/auth/init-registration", {
+    body: { phone: "9876543233" },
+    headers: { "x-forwarded-for": "10.0.0.91" },
+  });
+  assert.equal(initRes.status, 201);
+  const ownerOtp = await getLatestOtpCode();
+
+  const verifyRes = await request("POST", "/api/v1/auth/verify-phone", {
+    cookie: initRes.cookieHeader,
+    body: { code: ownerOtp },
+  });
+  assert.equal(verifyRes.status, 200);
+  const ownerOnboardingToken = extractCookieValue(verifyRes.cookieHeader, "accessToken");
+  assert.equal(verifyToken(ownerOnboardingToken).purpose, "onboarding");
+
+  // Attacker's old token is rejected (authVersion bumped) and attacker's password is rejected
+  const attackerProtectedCall = await request("GET", "/api/v1/matches/", { cookie: attackerCookie });
+  assert.equal(attackerProtectedCall.status, 401);
+
+  const attackerLoginAfter = await request("POST", "/api/v1/auth/password/sign-in", {
+    body: { username: "9876543233", password: attackerPass },
+  });
+  assert.equal(attackerLoginAfter.status, 400);
+
+  // Owner sets a new password -> since profileStage is already "complete", receives grant_access and profile is intact
+  const resetPassRes = await request("PATCH", "/api/v1/user/profile/password", {
+    cookie: verifyRes.cookieHeader,
+    body: { newPassword: "OwnerNew@123" },
+  });
+  assert.equal(resetPassRes.status, 200);
+  const ownerGrantToken = extractCookieValue(resetPassRes.cookieHeader, "accessToken");
+  assert.equal(verifyToken(ownerGrantToken).purpose, "grant_access");
+
+  const profileAfter = await Profile.findOne({ userId: victimUser._id }).lean();
+  assert.equal(profileAfter.fullName, "Victim User");
+  assert.equal(profileAfter.status, "active");
+
+  // Case B: Verified but incomplete profile logging in via signIn gets "onboarding", not "grant_access"
+  const incompleteUser = await User.create({
+    phone: "9876543234",
+    password: await hashPassword("UserPass@123"),
+    isPhoneVerified: true,
+    profileStage: "personal-info",
+    status: "active",
+  });
+  const incompleteLogin = await request("POST", "/api/v1/auth/password/sign-in", {
+    body: { username: "9876543234", password: "UserPass@123" },
+  });
+  assert.equal(incompleteLogin.status, 200);
+  const incompleteToken = extractCookieValue(incompleteLogin.cookieHeader, "accessToken");
+  assert.equal(verifyToken(incompleteToken).purpose, "onboarding");
+
+  const blockedMatchCall = await request("GET", "/api/v1/matches/", { cookie: incompleteLogin.cookieHeader });
+  assert.equal(blockedMatchCall.status, 401);
+
+  // Case C: SignInVerifyPhoneOtp also issues "onboarding" for incomplete profiles
+  const { hashOtp } = await import("../src/utils/otp.js");
+  await User.updateOne(
+    { _id: incompleteUser._id },
+    { $set: { otp: { codeHash: hashOtp("777888"), expiresAt: new Date(Date.now() + 5 * 60 * 1000), attempts: 0 } } },
+  );
+  const loginOtpSession = generateToken({
+    id: incompleteUser._id.toString(),
+    role: "user",
+    purpose: "login_phone_verification",
+    authVersion: 0,
+  });
+  const otpLoginRes = await request("POST", "/api/v1/auth/phone/otp", {
+    cookie: `accessToken=${loginOtpSession}`,
+    body: { code: "777888" },
+  });
+  assert.equal(otpLoginRes.status, 200);
+  const otpLoginToken = extractCookieValue(otpLoginRes.cookieHeader, "accessToken");
+  assert.equal(verifyToken(otpLoginToken).purpose, "onboarding");
+});
+
+test("8. Profile image upload strips EXIF/GPS metadata from original and rejects corrupt/unsupported files", async () => {
+  const { default: sharp } = await import("sharp");
+  const { generateToken } = await import("../src/utils/jwt.js");
+
+  const user = await User.create({
+    phone: "9876543222",
+    isPhoneVerified: true,
+    profileStage: "gallery",
+    status: "active",
+  });
+  const token = generateToken({
+    id: user._id.toString(),
+    role: "user",
+    purpose: "onboarding",
+    authVersion: 0,
+  });
+
+  // Build a JPEG containing GPS EXIF metadata
+  const jpegWithGps = await sharp({
+    create: { width: 16, height: 16, channels: 3, background: { r: 200, g: 50, b: 50 } },
+  })
+    .withMetadata({
+      exif: {
+        IFD0: { Make: "TestGPSCam" },
+        IFD3: {
+          GPSLatitudeRef: "N",
+          GPSLatitude: "28/1 36/1 0/1",
+          GPSLongitudeRef: "E",
+          GPSLongitude: "77/1 12/1 0/1",
+        },
+      },
+    })
+    .jpeg()
+    .toBuffer();
+
+  const beforeMeta = await sharp(jpegWithGps).metadata();
+  assert.ok(beforeMeta.exif, "Input JPEG must contain EXIF/GPS metadata before upload");
+
+  const form = new FormData();
+  form.append("images", new Blob([jpegWithGps], { type: "image/jpeg" }), "gps-photo.jpg");
+
+  const uploadRes = await originalFetch(`${baseUrl}/api/v1/user/profile/images`, {
+    method: "POST",
+    headers: { cookie: `accessToken=${token}` },
+    body: form,
+  });
+  assert.equal(uploadRes.status, 200);
+
+  const originalPut = s3Calls.find(
+    (c) => c.commandName === "PutObjectCommand" && !String(c.input?.Key || "").startsWith("variants/"),
+  );
+  assert.ok(originalPut, "Expected PutObjectCommand for original image");
+
+  const storedMeta = await sharp(originalPut.input.Body).metadata();
+  assert.equal(storedMeta.format, "jpeg");
+  assert.equal(storedMeta.exif, undefined, "Stored original must have no EXIF/GPS metadata");
+
+  // Corrupt JPEG (including multi-file batch with 1 valid + 1 corrupt) must be rejected with 400 and make 0 S3 calls
+  s3Calls.length = 0;
+  const badForm = new FormData();
+  badForm.append("images", new Blob([jpegWithGps], { type: "image/jpeg" }), "valid-first.jpg");
+  badForm.append("images", new Blob([Buffer.from("not-a-real-jpeg")], { type: "image/jpeg" }), "corrupt.jpg");
+  const badRes = await originalFetch(`${baseUrl}/api/v1/user/profile/images`, {
+    method: "POST",
+    headers: { cookie: `accessToken=${token}` },
+    body: badForm,
+  });
+  assert.equal(badRes.status, 400);
+  assert.equal(s3Calls.length, 0);
 });

@@ -418,7 +418,7 @@ export const handleUpdatePassword = async (req, res) => {
 
         if (!isValidPass) return sendRes(res, 400, false, "Strong password required");
 
-        const user = await User.findById(id).select("+password");
+        const user = await User.findById(id).select("+password isPhoneVerified profileStage authVersion");
         if (!user) return sendRes(res, 404, false, "User not found");
 
         // Registration sets the first password after phone verification; an
@@ -435,6 +435,15 @@ export const handleUpdatePassword = async (req, res) => {
         user.password = hashPass;
         advanceProfileStage(user, "gallery");
         await user.save();
+
+        if (req.user?.purpose === "onboarding" && user.profileStage === "complete" && user.isPhoneVerified) {
+            setAuthCookie(res, generateToken({
+                id: user._id.toString(),
+                role: "user",
+                purpose: "grant_access",
+                authVersion: user.authVersion || 0,
+            }));
+        }
 
         // Never return the credential document after changing its password.
         return sendRes(res, 200, true, "Password updated successfully");
@@ -686,6 +695,9 @@ export const handleUploadProfileImages = async (req, res) => {
             });
         }
         logger.error(error);
+        if (error?.statusCode === 400) {
+            return sendRes(res, 400, false, error.message || "Invalid image upload");
+        }
         return sendRes(res, 500, false, "Internal server error");
     }
 };

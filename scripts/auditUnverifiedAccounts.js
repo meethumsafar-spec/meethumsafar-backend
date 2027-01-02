@@ -49,9 +49,25 @@ const run = async () => {
       }
     }
 
+    const [completeUnverifiedCount, incompleteVerifiedUsers] = await Promise.all([
+      User.countDocuments({ status: "active", profileStage: "complete", isPhoneVerified: { $ne: true } }),
+      User.find({ status: "active", profileStage: { $ne: "complete" }, isPhoneVerified: true })
+        .select("_id profileStage")
+        .lean(),
+    ]);
+
+    const incompleteVerifiedByStage = {};
+    for (const u of incompleteVerifiedUsers) {
+      const stage = u.profileStage || "missing";
+      incompleteVerifiedByStage[stage] = (incompleteVerifiedByStage[stage] || 0) + 1;
+    }
+
     console.log(JSON.stringify({
       totalUnverifiedUsers: unverifiedUsers.length,
       suspiciousCount: suspicious.length,
+      completeUnverifiedCount,
+      incompleteVerifiedCount: incompleteVerifiedUsers.length,
+      incompleteVerifiedByStage,
       suspicious,
     }, null, 2));
   } finally {

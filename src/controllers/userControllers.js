@@ -103,7 +103,7 @@ export const initRegistration = async (req, res) => {
     // [DEPRECATED E1] Old duplicate check did not distinguish deleted records.
     /* if (user && user.profileStage === "complete") return sendRes(res, 400, false, "User already exists"); */
     // Fix E1: only active completed accounts are duplicates; the response follows sendRes's fixed envelope.
-    if (user && user.status === "active" && user.profileStage === "complete") {
+    if (user && user.status === "active" && user.profileStage === "complete" && user.isPhoneVerified) {
       return sendRes(res, 409, false, "ACCOUNT_EXISTS", { hint: "use_login" });
     }
 
@@ -278,9 +278,9 @@ export const verifyPhoneOtp = async (req, res) => {
     |--------------------------------------------------------------------------
     */
 
-    // Select otp.attempts alongside hidden +otp.* fields (selecting parent `otp` causes a Mongoose 9 path collision).
+    // Select otp.attempts alongside hidden +otp.* fields and +password (selecting parent `otp` causes a Mongoose 9 path collision).
     const user = await User.findById(id).select(
-      "phone otp.attempts isPhoneVerified status deletedAt profileStage authVersion +otp.codeHash +otp.code +otp.expiresAt"
+      "phone otp.attempts isPhoneVerified status deletedAt profileStage authVersion +password +otp.codeHash +otp.code +otp.expiresAt"
     );
 
     if (!user) {
@@ -418,7 +418,16 @@ export const verifyPhoneOtp = async (req, res) => {
     |--------------------------------------------------------------------------
     */
 
+    const hadUnverifiedPassword = !user.isPhoneVerified && Boolean(user.password);
     user.isPhoneVerified = true;
+
+    if (hadUnverifiedPassword) {
+      // Invalidate any password and sessions created while the phone was unverified.
+      user.password = undefined;
+      user.authVersion = (user.authVersion || 0) + 1;
+      user.refreshToken = undefined;
+      user.refreshTokenHash = undefined;
+    }
 
     /*
     | Clear OTP after successful verification
@@ -442,7 +451,7 @@ export const verifyPhoneOtp = async (req, res) => {
 
     await user.save();
 
-    const nextPurpose = isReactivation && user.profileStage === "complete"
+    const nextPurpose = !hadUnverifiedPassword && user.profileStage === "complete"
       ? "grant_access"
       : "onboarding";
     const accessToken = generateToken({
@@ -625,8 +634,8 @@ export const signIn = async (req, res) => {
     /* User.findOne({ phone: normalizedUsername }).select("password _id status isPhoneVerified authVersion"); */
     // Fix B3: explicitly select the hidden password hash needed by bcrypt verification.
     const user = isValidPhone
-      ? await User.findOne({ phone: normalizedUsername }).select("+password _id status isPhoneVerified authVersion")
-      : await User.findOne({ email: normalizedUsername }).select("+password _id status authVersion");
+      ? await User.findOne({ phone: normalizedUsername }).select("+password _id status isPhoneVerified profileStage authVersion")
+      : await User.findOne({ email: normalizedUsername }).select("+password _id status isPhoneVerified profileStage authVersion");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
@@ -636,7 +645,7 @@ export const signIn = async (req, res) => {
       return sendRes(res, 403, false, "User account is not active");
     }
 
-    if (isValidPhone && !user.isPhoneVerified) {
+    if (!user.isPhoneVerified) {
       return sendRes(res, 403, false, "Phone number is not verified");
     }
 
@@ -658,7 +667,7 @@ export const signIn = async (req, res) => {
     const accessToken = generateToken({
       id: user._id.toString(),
       role: "user",
-      purpose: "grant_access",
+      purpose: user.profileStage === "complete" ? "grant_access" : "onboarding",
       authVersion: user.authVersion || 0,
     });
 
@@ -772,7 +781,7 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
     }
 
     // Select otp.attempts alongside hidden +otp.* fields (selecting parent `otp` causes a Mongoose 9 path collision).
-    const user = await User.findById(id).select("otp.attempts status authVersion +otp.codeHash +otp.code +otp.expiresAt");
+    const user = await User.findById(id).select("otp.attempts status authVersion profileStage +otp.codeHash +otp.code +otp.expiresAt");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");
@@ -814,7 +823,7 @@ export const SignInVerifyPhoneOtp = async (req, res) => {
     const accessToken = generateToken({
       id: user._id.toString(),
       role: "user",
-      purpose: "grant_access",
+      purpose: user.profileStage === "complete" ? "grant_access" : "onboarding",
       authVersion: user.authVersion || 0,
     });
 
@@ -915,7 +924,7 @@ export const forgotPasswordPhoneVerify = async (req, res) => {
     }
 
     // Select otp.attempts alongside hidden +otp.* fields (selecting parent `otp` causes a Mongoose 9 path collision).
-    const user = await User.findById(id).select("otp.attempts status authVersion +otp.codeHash +otp.code +otp.expiresAt");
+    const user = await User.findById(id).select("otp.attempts status authVersion profileStage +otp.codeHash +otp.code +otp.expiresAt");
 
     if (!user) {
       return sendRes(res, 404, false, "User not found");

@@ -65,32 +65,79 @@ const uploadBuffer = async ({ key, buffer, contentType }) => s3Client.send(
     }),
 );
 
-// This profile-only path preserves original uploads while adding compact
-// derivatives. Chat media continues to use the existing upload helpers below.
+const ORIGINAL_FORMAT_HANDLERS = {
+    "image/jpeg": (pipeline) => pipeline.jpeg({ quality: 92 }),
+    "image/jpg": (pipeline) => pipeline.jpeg({ quality: 92 }),
+    "image/png": (pipeline) => pipeline.png(),
+    "image/webp": (pipeline) => pipeline.webp({ quality: 92 }),
+    "image/gif": (pipeline) => pipeline.gif(),
+    "image/avif": (pipeline) => pipeline.avif({ quality: 80 }),
+    "image/tiff": (pipeline) => pipeline.tiff(),
+};
+
+// Strip EXIF/GPS metadata while preserving orientation and original format.
+// Never call withMetadata(), and reject the upload if stripping fails.
+const stripOriginalImageMetadata = async (buffer, mimetype) => {
+    const normalizedMime = String(mimetype || "").toLowerCase();
+    const applyFormat = ORIGINAL_FORMAT_HANDLERS[normalizedMime];
+    if (!applyFormat) {
+        const err = new Error(`Unsupported image format: ${mimetype || "unknown"}`);
+        err.statusCode = 400;
+        throw err;
+    }
+
+    try {
+        const pipeline = sharp(buffer, {
+            failOn: "error",
+            limitInputPixels: 40_000_000,
+        }).rotate();
+        return await applyFormat(pipeline).toBuffer();
+    } catch (error) {
+        const err = new Error("Invalid or corrupt image file");
+        err.statusCode = 400;
+        err.cause = error;
+        throw err;
+    }
+};
+
+// This profile-only path preserves original uploads (stripped of EXIF/GPS) while adding compact
+// derivatives. Validate and process ALL files before any S3 upload so invalid files upload nothing.
 export const uploadProfileImages = async ({ files, folder }) => {
     if (!files?.length) throw new Error("Files are required");
 
-    const uploadedKeys = [];
+    const prepared = [];
     for (const file of files) {
         const originalKey = createKey(folder, file.originalname);
         const variantKeys = getProfileImageVariantKeys(originalKey);
-        try {
-            const [thumb, card] = await Promise.all([
-                createProfileImageVariant(file.buffer, 200),
-                createProfileImageVariant(file.buffer, 720),
-            ]);
+        const [strippedOriginal, thumb, card] = await Promise.all([
+            stripOriginalImageMetadata(file.buffer, file.mimetype),
+            createProfileImageVariant(file.buffer, 200),
+            createProfileImageVariant(file.buffer, 720),
+        ]);
+        prepared.push({
+            originalKey,
+            variantKeys,
+            contentType: file.mimetype,
+            strippedOriginal,
+            thumb,
+            card,
+        });
+    }
 
+    const uploadedKeys = [];
+    for (const item of prepared) {
+        try {
             const uploads = await Promise.allSettled([
-                uploadBuffer({ key: originalKey, buffer: file.buffer, contentType: file.mimetype }),
-                uploadBuffer({ key: variantKeys.thumbKey, buffer: thumb, contentType: "image/webp" }),
-                uploadBuffer({ key: variantKeys.cardKey, buffer: card, contentType: "image/webp" }),
+                uploadBuffer({ key: item.originalKey, buffer: item.strippedOriginal, contentType: item.contentType }),
+                uploadBuffer({ key: item.variantKeys.thumbKey, buffer: item.thumb, contentType: "image/webp" }),
+                uploadBuffer({ key: item.variantKeys.cardKey, buffer: item.card, contentType: "image/webp" }),
             ]);
             const failedUpload = uploads.find((result) => result.status === "rejected");
             if (failedUpload) throw failedUpload.reason;
-            uploadedKeys.push(originalKey);
+            uploadedKeys.push(item.originalKey);
         } catch (error) {
-            // A failed batch can leave a subset of the three objects in S3.
-            await deleteMultipleFiles({ keys: [...uploadedKeys, originalKey] }).catch(() => {});
+            // A failed S3 upload can leave a subset of the three objects in S3.
+            await deleteMultipleFiles({ keys: [...uploadedKeys, item.originalKey] }).catch(() => {});
             throw error;
         }
     }
@@ -181,15 +228,17 @@ export const getProfileImageUrls = async ({ keys = [], imageVariants = [], expir
     }));
 };
 
-// Guest discovery must never expose raw S3 keys or original full-res URLs.
+// Guest discovery must never expose raw S3 keys or originalUrl; fall back to
+// a signed original URL only when card/thumb variants have not been generated yet.
 export const getGuestProfileImageUrls = async ({ keys = [], imageVariants = [], expiresIn = 3600 }) => {
     if (!keys.length) return [];
     const variantsByOriginal = new Map(imageVariants.map((item) => [item.originalKey, item]));
 
-    const resolved = await Promise.all(keys.map(async (key) => {
+    return Promise.all(keys.map(async (key) => {
         const variants = variantsByOriginal.get(key);
         if (!variants?.cardKey || !variants?.thumbKey) {
-            return null;
+            const fallbackUrl = await getPresignedUrl({ key, expiresIn });
+            return { url: fallbackUrl, cardUrl: fallbackUrl, thumbnailUrl: fallbackUrl };
         }
         const [cardUrl, thumbnailUrl] = await Promise.all([
             getPresignedUrl({ key: variants.cardKey, expiresIn }),
@@ -197,8 +246,6 @@ export const getGuestProfileImageUrls = async ({ keys = [], imageVariants = [], 
         ]);
         return { url: cardUrl, cardUrl, thumbnailUrl };
     }));
-
-    return resolved.filter(Boolean);
 };
 
 export const deleteFile = async ({key}) => {
